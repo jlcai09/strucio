@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 strucio-core.workspace = true
 strucio-async.workspace = true
+strucio-wire.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 
