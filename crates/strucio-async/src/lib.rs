@@ -9,5 +9,7 @@ pub mod pipeline;
 pub mod writer;
 
 pub use budget::{ExportProgress, JobState};
-pub use pipeline::{AsyncWriter, BackpressurePolicy, ExportJob, ExportResult, PushError};
+pub use pipeline::{
+    AsyncWriter, BackpressurePolicy, CancelHandle, ExportJob, ExportResult, PushError,
+};
 pub use strucio_core;

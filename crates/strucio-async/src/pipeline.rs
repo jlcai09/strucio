@@ -687,6 +687,22 @@ fn verify_ready_to_commit(state: &SharedState, written: usize) -> Result<()> {
     }
 }
 
+/// Lock-free handle allowing cancellation from another thread without holding writer/job locks.
+#[derive(Clone)]
+pub struct CancelHandle {
+    state: Arc<SharedState>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        let _ = self.state.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.is_cancelled()
+    }
+}
+
 /// Handle to a running background export job.
 ///
 /// Dropping the handle without calling `wait()` cancels the job and joins all threads cleanly,
@@ -893,6 +909,12 @@ impl ExportJob {
 
     pub fn cancel(&self) {
         let _ = self.state.cancel();
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// Block until the export completes, fails, or is cancelled.
@@ -1207,6 +1229,12 @@ impl AsyncWriter {
 
     pub fn cancel(&self) {
         let _ = self.state.cancel();
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// Close the input channel, wait for all queued frames to be flushed and committed,
