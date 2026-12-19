@@ -570,6 +570,7 @@ dependencies = [
  "flate2",
  "strucio-core",
  "tempfile",
+ "thiserror",
  "zstd",
 ]
 

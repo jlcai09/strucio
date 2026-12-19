@@ -8,6 +8,7 @@ description = "Bounded 3-stage asynchronous structure export pipeline and stream
 
 [dependencies]
 strucio-core.workspace = true
+thiserror.workspace = true
 crossbeam-channel.workspace = true
 crossbeam-queue.workspace = true
 flate2.workspace = true
