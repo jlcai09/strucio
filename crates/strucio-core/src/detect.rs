@@ -131,6 +131,22 @@ pub fn detect_format(path: &Path) -> Option<FormatKind> {
     None
 }
 
+/// Check whether raw header bytes look like a legacy Python pickle `.traj` file.
+pub fn is_legacy_pickle_traj_header(slice: &[u8]) -> bool {
+    if slice.len() < 2 {
+        return false;
+    }
+    // ASE legacy `PickleTrajectory` writes the literal ASCII header `PickleTrajectory`.
+    if slice.windows(16).any(|w| w == b"PickleTrajectory") {
+        return true;
+    }
+    // Pickle protocol 2..5 starts with 0x80 <proto>, or ASCII protocol 0/1 starts with `(`, `ccop`.
+    if slice[0] == 0x80 && (2..=5).contains(&slice[1]) {
+        return true;
+    }
+    slice[0] == b'(' || (slice.len() >= 4 && &slice[..4] == b"ccop")
+}
+
 /// Detect whether a path is a legacy Python pickle `.traj` file.
 pub fn is_legacy_pickle_traj(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
@@ -140,19 +156,7 @@ pub fn is_legacy_pickle_traj(path: &Path) -> bool {
     let Ok(n) = f.read(&mut head) else {
         return false;
     };
-    if n < 2 {
-        return false;
-    }
-    let slice = &head[..n];
-    // ASE legacy `PickleTrajectory` writes the literal ASCII header `PickleTrajectory`.
-    if slice.windows(16).any(|w| w == b"PickleTrajectory") {
-        return true;
-    }
-    // Pickle protocol 2..5 starts with 0x80 <proto>, or ASCII protocol 0/1 starts with `(`, `ccop`.
-    if slice[0] == 0x80 && (2..=5).contains(&slice[1]) {
-        return true;
-    }
-    slice[0] == b'(' || (n >= 4 && &slice[..4] == b"ccop")
+    is_legacy_pickle_traj_header(&head[..n])
 }
 
 #[cfg(test)]

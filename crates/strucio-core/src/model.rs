@@ -80,7 +80,7 @@ impl FormatKind {
 
     /// True if this format currently has a native reader/writer in `strucio-core`.
     pub fn is_implemented_phase1(self) -> bool {
-        matches!(self, Self::Xyz | Self::ExtXyz | Self::Poscar)
+        matches!(self, Self::Xyz | Self::ExtXyz | Self::Poscar | Self::AseTraj)
     }
 }
 
@@ -361,17 +361,7 @@ impl Frame {
     /// Merges same-basis partial constraints (`FixCartesian` with `FixCartesian`,
     /// `FixScaled` with `FixScaled`) before checking whether all three axes are fixed.
     pub fn fixed_indices(&self) -> Vec<usize> {
-        let (fixed_all, cart_masks, scaled_masks) = self.merged_constraints();
-        let mut out = Vec::new();
-        for i in 0..self.n_atoms() {
-            if fixed_all[i]
-                || cart_masks[i] == [true, true, true]
-                || scaled_masks[i] == [true, true, true]
-            {
-                out.push(i);
-            }
-        }
-        out
+        fixed_indices_for_constraints(&self.constraints, self.n_atoms())
     }
 
     /// Maximum atomic force norm (eV/Å), optionally excluding completely fixed atoms.
@@ -600,6 +590,56 @@ impl FrameBatchF32 {
             pbc: first.pbc,
         })
     }
+}
+
+/// Sorted, deduplicated list of completely fixed atom indices (0-based) for `constraints`.
+/// Merges same-basis partial masks (`FixCartesian` with `FixCartesian`,
+/// `FixScaled` with `FixScaled`) before checking whether all three axes are fixed.
+pub fn fixed_indices_for_constraints(constraints: &[Constraint], n_atoms: usize) -> Vec<usize> {
+    let mut fixed_all = vec![false; n_atoms];
+    let mut cart_masks = vec![[false; 3]; n_atoms];
+    let mut scaled_masks = vec![[false; 3]; n_atoms];
+
+    for c in constraints {
+        match c {
+            Constraint::FixAtoms { indices } => {
+                for &idx in indices {
+                    let i = idx as usize;
+                    if i < n_atoms {
+                        fixed_all[i] = true;
+                    }
+                }
+            }
+            Constraint::FixCartesian { index, mask } => {
+                let i = *index as usize;
+                if i < n_atoms {
+                    for k in 0..3 {
+                        cart_masks[i][k] |= mask[k];
+                    }
+                }
+            }
+            Constraint::FixScaled { index, mask } => {
+                let i = *index as usize;
+                if i < n_atoms {
+                    for k in 0..3 {
+                        scaled_masks[i][k] |= mask[k];
+                    }
+                }
+            }
+            Constraint::Unknown { .. } => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for i in 0..n_atoms {
+        if fixed_all[i]
+            || cart_masks[i] == [true, true, true]
+            || scaled_masks[i] == [true, true, true]
+        {
+            out.push(i);
+        }
+    }
+    out
 }
 
 /// Volumetric grid payload for `CUBE` / `CHGCAR` / `LOCPOT` / `ELFCAR` (Phase 3).
