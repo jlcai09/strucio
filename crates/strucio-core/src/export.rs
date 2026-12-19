@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StrucioError};
-use crate::formats::{ase_traj, extxyz, poscar};
+use crate::formats::{ase_traj, extxyz, poscar, xsd};
 use crate::io::{CancelToken, FrameSelection};
 use crate::model::{FormatKind, Frame};
 
@@ -271,6 +271,26 @@ pub fn export_frames_sync<P: AsRef<Path>>(
                 w.finish()?;
             }
             Ok(selected.len())
+        }
+        FormatKind::Xsd => {
+            if selected.len() != 1 {
+                return Err(StrucioError::InvalidData(format!(
+                    "XSD export requires exactly 1 selected frame, got {}",
+                    selected.len()
+                )));
+            }
+            let mut buf = Vec::new();
+            xsd::format_frame_into(selected[0], &mut buf)?;
+            if options.atomic {
+                let mut tmp = TempAtomicFile::create(out_path)?;
+                tmp.file_mut()
+                    .write_all(&buf)
+                    .map_err(|e| StrucioError::io(out_path, e))?;
+                tmp.commit()?;
+            } else {
+                std::fs::write(out_path, &buf).map_err(|e| StrucioError::io(out_path, e))?;
+            }
+            Ok(1)
         }
         other => Err(StrucioError::unsupported(
             other.as_str(),

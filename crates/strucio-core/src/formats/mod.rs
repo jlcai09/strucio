@@ -1,3 +1,16 @@
+#[cfg(feature = "ase-db")]
+pub mod ase_db;
 pub mod ase_traj;
+pub mod chgcar;
+pub mod cif;
+pub mod cube;
+pub mod dmol_arc;
 pub mod extxyz;
+pub mod lammps;
+pub mod outcar;
+pub mod pdb;
 pub mod poscar;
+pub mod vasprun_xml;
+pub mod xdatcar;
+pub mod xsd;
+pub mod xsf;

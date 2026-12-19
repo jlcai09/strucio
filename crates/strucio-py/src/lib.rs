@@ -20,12 +20,10 @@ use strucio_async::{
     AsyncWriter as RustAsyncWriter, BackpressurePolicy, CancelHandle,
     ExportJob as RustExportJob, PushError,
 };
-use strucio_core::formats::poscar;
 use strucio_core::{
-    ArrayData, AseTrajReader, CancelToken as RustCancelToken, Compression, Constraint,
-    ExportOptions, ExtXyzReader, FormatKind, Frame as RustFrame, FrameBatchF32, FrameSelection,
-    MetaValue, StrucioError as RustError, detect_format as rust_detect_format,
-    is_legacy_pickle_traj,
+    AnyReader, ArrayData, CancelToken as RustCancelToken, Compression, Constraint, ExportOptions,
+    FormatKind, Frame as RustFrame, FrameBatchF32, FrameSelection, MetaValue,
+    StrucioError as RustError, detect_format as rust_detect_format, is_legacy_pickle_traj,
 };
 use strucio_wire::{
     Cwb1Meta, PositionCodec, StreamRecord, decode_cwb1 as rust_decode_cwb1,
@@ -1014,15 +1012,9 @@ impl PyFrameBatch {
     }
 }
 
-enum ReaderBackend {
-    ExtXyz(ExtXyzReader),
-    AseTraj(AseTrajReader),
-    Poscar(RustFrame),
-}
-
 #[pyclass(name = "Reader")]
 struct PyReader {
-    backend: Arc<ReaderBackend>,
+    backend: Arc<AnyReader>,
     format: FormatKind,
     n_frames: usize,
     scan_completed: bool,
@@ -1062,15 +1054,12 @@ impl PyReader {
 
     fn read_frame(&self, py: Python<'_>, index: i64) -> PyResult<PyFrame> {
         let backend = Arc::clone(&self.backend);
+        let total = self.n_frames;
         let frame = py
-            .allow_threads(|| match backend.as_ref() {
-                ReaderBackend::ExtXyz(r) => r.read_frame(index),
-                ReaderBackend::AseTraj(r) => r.read_frame(index),
-                ReaderBackend::Poscar(f) => {
-                    let resolved = FrameSelection::Single(index).resolve(1)?;
-                    let _ = resolved;
-                    Ok(f.clone())
-                }
+            .allow_threads(|| {
+                let resolved = FrameSelection::Single(index).resolve(total)?;
+                let idx = resolved[0];
+                backend.read_frame(idx)
             })
             .map_err(|e| to_py_err(py, e))?;
         Ok(PyFrame { inner: frame })
@@ -1086,12 +1075,7 @@ impl PyReader {
                 let indices = selection.resolve(total)?;
                 let mut frames = Vec::with_capacity(indices.len());
                 for idx in indices {
-                    let f = match backend.as_ref() {
-                        ReaderBackend::ExtXyz(r) => r.read_frame(idx as i64)?,
-                        ReaderBackend::AseTraj(r) => r.read_frame(idx as i64)?,
-                        ReaderBackend::Poscar(f) => f.clone(),
-                    };
-                    frames.push(f);
+                    frames.push(backend.read_frame(idx)?);
                 }
                 FrameBatchF32::from_frames(&frames)
             })
@@ -1101,35 +1085,43 @@ impl PyReader {
 
     fn energies(&self, py: Python<'_>) -> PyResult<Vec<Option<f64>>> {
         let backend = Arc::clone(&self.backend);
-        py.allow_threads(|| match backend.as_ref() {
-            ReaderBackend::ExtXyz(r) => {
-                let mut out = Vec::with_capacity(r.len());
-                for i in 0..r.len() {
-                    out.push(r.read_frame(i as i64)?.energy);
-                }
-                Ok(out)
-            }
-            ReaderBackend::AseTraj(r) => r.energies(None),
-            ReaderBackend::Poscar(f) => Ok(vec![f.energy]),
-        })
-        .map_err(|e| to_py_err(py, e))
+        py.allow_threads(|| backend.energies())
+            .map_err(|e| to_py_err(py, e))
     }
 
     #[pyo3(signature = (exclude_fixed = true))]
     fn fmax_all(&self, py: Python<'_>, exclude_fixed: bool) -> PyResult<Vec<Option<f64>>> {
         let backend = Arc::clone(&self.backend);
-        py.allow_threads(|| match backend.as_ref() {
-            ReaderBackend::ExtXyz(r) => {
-                let mut out = Vec::with_capacity(r.len());
-                for i in 0..r.len() {
-                    out.push(r.read_frame(i as i64)?.fmax(exclude_fixed));
-                }
-                Ok(out)
-            }
-            ReaderBackend::AseTraj(r) => r.fmax_all(exclude_fixed, None),
-            ReaderBackend::Poscar(f) => Ok(vec![f.fmax(exclude_fixed)]),
-        })
-        .map_err(|e| to_py_err(py, e))
+        py.allow_threads(|| backend.fmax_all(exclude_fixed, None))
+            .map_err(|e| to_py_err(py, e))
+    }
+
+    fn volume<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(vol) = self.backend.volume() else {
+            return Ok(None);
+        };
+        let d = PyDict::new(py);
+        d.set_item("shape", vol.shape.to_vec())?;
+        d.set_item("origin", PyArray1::from_slice(py, &vol.origin))?;
+        d.set_item(
+            "grid_vectors",
+            PyArray1::from_slice(py, &vol.grid_vectors)
+                .reshape([3, 3])
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+        )?;
+        d.set_item(
+            "data",
+            PyArray1::from_slice(py, &vol.data)
+                .reshape(vol.shape)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+        )?;
+        d.set_item(
+            "frame",
+            PyFrame {
+                inner: vol.frame.clone(),
+            },
+        )?;
+        Ok(Some(d))
     }
 }
 
@@ -1329,7 +1321,7 @@ fn open(py: Python<'_>, path: &str, cancel: Option<&PyCancelToken>) -> PyResult<
     let p = PathBuf::from(path);
     let token = cancel.map(|c| Arc::clone(&c.inner));
     let opened = py
-        .allow_threads(|| -> strucio_core::Result<(ReaderBackend, FormatKind, usize, bool, bool, Vec<String>)> {
+        .allow_threads(|| -> strucio_core::Result<(AnyReader, FormatKind, usize, bool, bool, Vec<String>)> {
             if is_legacy_pickle_traj(&p) {
                 return Err(RustError::unsupported(
                     "pickle_traj",
@@ -1339,50 +1331,17 @@ fn open(py: Python<'_>, path: &str, cancel: Option<&PyCancelToken>) -> PyResult<
             }
             let fmt = rust_detect_format(&p)
                 .ok_or_else(|| RustError::FormatDetection(p.clone()))?;
-            let tok_ref = token.as_deref();
-            match fmt {
-                FormatKind::ExtXyz | FormatKind::Xyz => {
-                    let r = ExtXyzReader::open(&p, tok_ref)?;
-                    let rep = r.report();
-                    let scan_completed = rep.scan_completed;
-                    let file_incomplete = rep.file_incomplete;
-                    let warns = rep.warnings.iter().map(|w| format!("{w:?}")).collect();
-                    let n = r.len();
-                    Ok((
-                        ReaderBackend::ExtXyz(r),
-                        fmt,
-                        n,
-                        scan_completed,
-                        file_incomplete,
-                        warns,
-                    ))
-                }
-                FormatKind::AseTraj => {
-                    let r = AseTrajReader::open(&p, tok_ref)?;
-                    let rep = r.report();
-                    let scan_completed = rep.scan_completed;
-                    let file_incomplete = rep.file_incomplete;
-                    let warns = rep.warnings.iter().map(|w| format!("{w:?}")).collect();
-                    let n = r.len();
-                    Ok((
-                        ReaderBackend::AseTraj(r),
-                        fmt,
-                        n,
-                        scan_completed,
-                        file_incomplete,
-                        warns,
-                    ))
-                }
-                FormatKind::Poscar => {
-                    let f = poscar::read_path(&p)?;
-                    Ok((ReaderBackend::Poscar(f), fmt, 1, true, false, Vec::new()))
-                }
-                other => Err(RustError::unsupported(
-                    other.as_str(),
-                    "native reader for this format is not yet implemented",
-                    Some("ase"),
-                )),
-            }
+            let r = AnyReader::open(&p, Some(fmt), token.as_deref())?;
+            let (scan_completed, file_incomplete, warns) = match r.report() {
+                Some(rep) => (
+                    rep.scan_completed,
+                    rep.file_incomplete,
+                    rep.warnings.iter().map(|w| format!("{w:?}")).collect(),
+                ),
+                None => (true, false, Vec::new()),
+            };
+            let n = r.len();
+            Ok((r, fmt, n, scan_completed, file_incomplete, warns))
         })
         .map_err(|e| to_py_err(py, e))?;
     Ok(PyReader {

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Core Rust data model, format parsers/writers, and trajectory indexing for strucio."
 
+[features]
+default = ["ase-db"]
+ase-db = ["dep:rusqlite"]
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -14,6 +18,8 @@ fast-float2.workspace = true
 memchr.workspace = true
 ryu.workspace = true
 itoa.workspace = true
+quick-xml.workspace = true
+rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,11 +9,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use strucio_async::ExportJob;
-use strucio_core::formats::poscar;
 use strucio_core::{
-    AseTrajReader, Compression, ExportOptions, ExtXyzReader, FormatKind, Frame, FrameBatchF32,
-    FrameSelection, Result, StrucioError, TempAtomicFile, cell_volume, detect_format,
-    is_legacy_pickle_traj, symbol_for_number,
+    AnyReader, Compression, ExportOptions, FormatKind, Frame, FrameBatchF32, FrameSelection,
+    Result, StrucioError, TempAtomicFile, cell_volume, detect_format, is_legacy_pickle_traj,
+    symbol_for_number,
 };
 use strucio_wire::{
     Cwb1Meta, PositionCodec, encode_cwb1, encode_cws_chunk, encode_cws_done, encode_cws_header,
@@ -192,45 +191,31 @@ fn check_supported_input(path: &Path) -> Result<FormatKind> {
         ));
     }
     let fmt = detect_format(path).ok_or_else(|| StrucioError::FormatDetection(path.to_path_buf()))?;
-    match fmt {
-        FormatKind::ExtXyz | FormatKind::Xyz | FormatKind::Poscar | FormatKind::AseTraj => Ok(fmt),
-        other => Err(StrucioError::unsupported(
-            other.as_str(),
+    if fmt.is_readable() {
+        Ok(fmt)
+    } else {
+        Err(StrucioError::unsupported(
+            fmt.as_str(),
             "native reader for this format is not yet implemented",
             Some("ase"),
-        )),
+        ))
     }
 }
 
 fn cmd_info(path: &Path, json_out: bool) -> Result<()> {
     let fmt = check_supported_input(path)?;
-    let (n_frames, scan_completed, file_incomplete, warning_count, first_frame) = match fmt {
-        FormatKind::ExtXyz | FormatKind::Xyz => {
-            let r = ExtXyzReader::open(path, None)?;
-            let rep = r.report();
-            let f0 = if r.len() > 0 {
-                Some(r.read_frame(0)?)
-            } else {
-                None
-            };
-            (r.len(), rep.scan_completed, rep.file_incomplete, rep.warnings.len(), f0)
-        }
-        FormatKind::AseTraj => {
-            let r = AseTrajReader::open(path, None)?;
-            let rep = r.report();
-            let f0 = if r.len() > 0 {
-                Some(r.read_frame(0)?)
-            } else {
-                None
-            };
-            (r.len(), rep.scan_completed, rep.file_incomplete, rep.warnings.len(), f0)
-        }
-        FormatKind::Poscar => {
-            let f = poscar::read_path(path)?;
-            (1, true, false, 0, Some(f))
-        }
-        _ => unreachable!(),
+    let r = AnyReader::open(path, Some(fmt), None)?;
+    let n_frames = r.len();
+    let (scan_completed, file_incomplete, warning_count) = match r.report() {
+        Some(rep) => (rep.scan_completed, rep.file_incomplete, rep.warnings.len()),
+        None => (true, false, 0),
     };
+    let first_frame = if n_frames > 0 {
+        Some(r.read_frame(0)?)
+    } else {
+        None
+    };
+    let grid_shape = r.volume().map(|v| v.shape);
 
     let n_atoms = first_frame.as_ref().map(|f| f.numbers.len());
     let pbc = first_frame.as_ref().map(|f| f.pbc);
@@ -256,6 +241,7 @@ fn cmd_info(path: &Path, json_out: bool) -> Result<()> {
             "n_atoms": n_atoms,
             "pbc": pbc,
             "volume": volume,
+            "grid_shape": grid_shape,
             "symbols": symbols,
         });
         println!("{}", serde_json::to_string_pretty(&obj).unwrap());
@@ -274,36 +260,18 @@ fn cmd_info(path: &Path, json_out: bool) -> Result<()> {
         if let Some(v) = volume {
             println!("volume: {v:.6}");
         }
+        if let Some(gs) = grid_shape {
+            println!("grid_shape: {}x{}x{}", gs[0], gs[1], gs[2]);
+        }
     }
     Ok(())
 }
 
 fn cmd_energies(path: &Path, json_out: bool) -> Result<()> {
     let fmt = check_supported_input(path)?;
-    let (energies, fmaxes): (Vec<Option<f64>>, Vec<Option<f64>>) = match fmt {
-        FormatKind::ExtXyz | FormatKind::Xyz => {
-            let r = ExtXyzReader::open(path, None)?;
-            let mut es = Vec::with_capacity(r.len());
-            let mut fs = Vec::with_capacity(r.len());
-            for i in 0..r.len() {
-                let f = r.read_frame(i as i64)?;
-                es.push(f.energy);
-                fs.push(f.fmax(true));
-            }
-            (es, fs)
-        }
-        FormatKind::AseTraj => {
-            let r = AseTrajReader::open(path, None)?;
-            let es = r.energies(None)?;
-            let fs = r.fmax_all(true, None)?;
-            (es, fs)
-        }
-        FormatKind::Poscar => {
-            let f = poscar::read_path(path)?;
-            (vec![f.energy], vec![f.fmax(true)])
-        }
-        _ => unreachable!(),
-    };
+    let r = AnyReader::open(path, Some(fmt), None)?;
+    let energies = r.energies()?;
+    let fmaxes = r.fmax_all(true, None)?;
 
     if json_out {
         let rows: Vec<_> = energies
@@ -325,35 +293,14 @@ fn cmd_energies(path: &Path, json_out: bool) -> Result<()> {
 
 fn read_selected_frames(path: &Path, selection: &FrameSelection) -> Result<(FormatKind, usize, Vec<usize>, Vec<Frame>)> {
     let fmt = check_supported_input(path)?;
-    match fmt {
-        FormatKind::ExtXyz | FormatKind::Xyz => {
-            let r = ExtXyzReader::open(path, None)?;
-            let total = r.len();
-            let indices = selection.resolve(total)?;
-            let mut frames = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                frames.push(r.read_frame(idx as i64)?);
-            }
-            Ok((fmt, total, indices, frames))
-        }
-        FormatKind::AseTraj => {
-            let r = AseTrajReader::open(path, None)?;
-            let total = r.len();
-            let indices = selection.resolve(total)?;
-            let mut frames = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                frames.push(r.read_frame(idx as i64)?);
-            }
-            Ok((fmt, total, indices, frames))
-        }
-        FormatKind::Poscar => {
-            let indices = selection.resolve(1)?;
-            let base = poscar::read_path(path)?;
-            let frames = indices.iter().map(|_| base.clone()).collect();
-            Ok((fmt, 1, indices, frames))
-        }
-        _ => unreachable!(),
+    let r = AnyReader::open(path, Some(fmt), None)?;
+    let total = r.len();
+    let indices = selection.resolve(total)?;
+    let mut frames = Vec::with_capacity(indices.len());
+    for &idx in &indices {
+        frames.push(r.read_frame(idx)?);
     }
+    Ok((fmt, total, indices, frames))
 }
 
 fn cmd_dump_wire(

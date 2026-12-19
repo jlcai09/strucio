@@ -34,6 +34,8 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zstd = "0.13"
 mimalloc = { version = "0.1", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
+quick-xml = "0.42"
+rusqlite = { version = "0.37", features = ["bundled"] }
 pyo3 = "0.25"
 numpy = "0.25"
 tempfile = "3.27"

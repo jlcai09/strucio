@@ -1544,6 +1544,7 @@ fn write_meta_value(
 }
 
 /// Indexed O(1) random-access handle for multi-frame `XYZ` / `extxyz` files.
+#[derive(Debug)]
 pub struct ExtXyzReader {
     path: PathBuf,
     file: File,

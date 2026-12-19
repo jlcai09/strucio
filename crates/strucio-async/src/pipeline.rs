@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
 use crossbeam_queue::ArrayQueue;
-use strucio_core::formats::{extxyz, poscar};
+use strucio_core::formats::{extxyz, poscar, xsd};
 use strucio_core::{
-    AseTrajReader, AseTrajWriter, Compression, ExportOptions, ExtXyzReader, FormatKind, Frame,
-    FrameSelection, Result, ScanReport, StrucioError, TempAtomicFile, detect_format,
-    is_legacy_pickle_traj,
+    AnyReader, AseTrajWriter, Compression, ExportOptions, FormatKind, Frame, FrameSelection,
+    Result, ScanReport, StrucioError, TempAtomicFile, detect_format, is_legacy_pickle_traj,
 };
 use thiserror::Error;
 
@@ -170,7 +169,7 @@ fn validate_options(options: &ExportOptions) -> Result<()> {
         ));
     }
     match options.format {
-        FormatKind::ExtXyz | FormatKind::Xyz | FormatKind::Poscar => Ok(()),
+        FormatKind::ExtXyz | FormatKind::Xyz | FormatKind::Poscar | FormatKind::Xsd => Ok(()),
         FormatKind::AseTraj => {
             if options.compression != Compression::None {
                 return Err(StrucioError::InvalidData(
@@ -425,6 +424,7 @@ fn spawn_text_stages(
                             FormatKind::Poscar => {
                                 poscar::format_frame_into(&item.frame, poscar_direct, &mut buf)
                             }
+                            FormatKind::Xsd => xsd::format_frame_into(&item.frame, &mut buf),
                             _ => Err(StrucioError::unsupported(
                                 format.as_str(),
                                 "unsupported text export format",
@@ -562,9 +562,14 @@ fn run_text_writer(
             ));
         }
     }
-    if format == FormatKind::Poscar && state.frames_written() != 1 {
+    if matches!(format, FormatKind::Poscar | FormatKind::Xsd) && state.frames_written() != 1 {
+        let label = if format == FormatKind::Poscar {
+            "POSCAR"
+        } else {
+            "XSD"
+        };
         return Err(StrucioError::InvalidData(format!(
-            "POSCAR export requires exactly 1 selected frame, got {}",
+            "{label} export requires exactly 1 selected frame, got {}",
             state.frames_written()
         )));
     }
@@ -826,15 +831,12 @@ impl ExportJob {
                 Some("ase"),
             )
         })?;
-        match input_fmt {
-            FormatKind::ExtXyz | FormatKind::Xyz | FormatKind::Poscar | FormatKind::AseTraj => {}
-            other => {
-                return Err(StrucioError::unsupported(
-                    other.as_str(),
-                    "streaming export reader for this input format is not yet implemented",
-                    Some("ase"),
-                ));
-            }
+        if !input_fmt.is_readable() {
+            return Err(StrucioError::unsupported(
+                input_fmt.as_str(),
+                "streaming export reader for this input format is not yet implemented",
+                Some("ase"),
+            ));
         }
 
         let state = SharedState::new(options.max_inflight_bytes, None);
@@ -985,97 +987,29 @@ fn run_file_producer(
     state: &Arc<SharedState>,
 ) -> Result<Option<usize>> {
     let mut seq: usize = 0;
-    match input_fmt {
-        FormatKind::ExtXyz | FormatKind::Xyz => {
-            let reader = ExtXyzReader::open(input_path, Some(&state.cancel))?;
-            validate_scan_report("extxyz", reader.report())?;
-            let indices = selection.resolve(reader.len())?;
-            state.set_frames_total(indices.len());
-            for idx in indices {
-                if state.is_cancelled() || state.has_error() {
-                    return Ok(None);
-                }
-                let idx_i64 = i64::try_from(idx).map_err(|_| {
-                    StrucioError::InvalidData(format!("frame index {idx} overflows i64"))
-                })?;
-                let frame = reader.read_frame(idx_i64)?;
-                if !frame_passes_filter(&frame, energy_max, fmax_max) {
-                    continue;
-                }
-                let bytes = estimate_frame_bytes(&frame);
-                let Ok(permit) = state.acquire_blocking(bytes) else {
-                    return Ok(None);
-                };
-                state.inc_read();
-                if send_interruptible(tx_work, FrameItem { seq, frame, permit }, state).is_err() {
-                    return Ok(None);
-                }
-                seq += 1;
-            }
+    let reader = AnyReader::open(input_path, Some(input_fmt), Some(&state.cancel))?;
+    if let Some(rep) = reader.report() {
+        validate_scan_report(input_fmt.as_str(), rep)?;
+    }
+    let indices = selection.resolve(reader.len())?;
+    state.set_frames_total(indices.len());
+    for idx in indices {
+        if state.is_cancelled() || state.has_error() {
+            return Ok(None);
         }
-        FormatKind::AseTraj => {
-            let reader = AseTrajReader::open(input_path, Some(&state.cancel))?;
-            validate_scan_report("ase_traj", reader.report())?;
-            let indices = selection.resolve(reader.len())?;
-            state.set_frames_total(indices.len());
-            for idx in indices {
-                if state.is_cancelled() || state.has_error() {
-                    return Ok(None);
-                }
-                let idx_i64 = i64::try_from(idx).map_err(|_| {
-                    StrucioError::InvalidData(format!("frame index {idx} overflows i64"))
-                })?;
-                let frame = reader.read_frame(idx_i64)?;
-                if !frame_passes_filter(&frame, energy_max, fmax_max) {
-                    continue;
-                }
-                let bytes = estimate_frame_bytes(&frame);
-                let Ok(permit) = state.acquire_blocking(bytes) else {
-                    return Ok(None);
-                };
-                state.inc_read();
-                if send_interruptible(tx_work, FrameItem { seq, frame, permit }, state).is_err() {
-                    return Ok(None);
-                }
-                seq += 1;
-            }
+        let frame = reader.read_frame(idx)?;
+        if !frame_passes_filter(&frame, energy_max, fmax_max) {
+            continue;
         }
-        FormatKind::Poscar => {
-            let indices = selection.resolve(1)?;
-            state.set_frames_total(indices.len());
-            if !indices.is_empty() {
-                if state.is_cancelled() || state.has_error() {
-                    return Ok(None);
-                }
-                let base_frame = poscar::read_path(input_path)?;
-                if frame_passes_filter(&base_frame, energy_max, fmax_max) {
-                    for _ in indices {
-                        if state.is_cancelled() || state.has_error() {
-                            return Ok(None);
-                        }
-                        let frame = base_frame.clone();
-                        let bytes = estimate_frame_bytes(&frame);
-                        let Ok(permit) = state.acquire_blocking(bytes) else {
-                            return Ok(None);
-                        };
-                        state.inc_read();
-                        if send_interruptible(tx_work, FrameItem { seq, frame, permit }, state)
-                            .is_err()
-                        {
-                            return Ok(None);
-                        }
-                        seq += 1;
-                    }
-                }
-            }
+        let bytes = estimate_frame_bytes(&frame);
+        let Ok(permit) = state.acquire_blocking(bytes) else {
+            return Ok(None);
+        };
+        state.inc_read();
+        if send_interruptible(tx_work, FrameItem { seq, frame, permit }, state).is_err() {
+            return Ok(None);
         }
-        other => {
-            return Err(StrucioError::unsupported(
-                other.as_str(),
-                "streaming export reader for this input format is not yet implemented",
-                Some("ase"),
-            ));
-        }
+        seq += 1;
     }
     Ok(Some(seq))
 }
@@ -1205,10 +1139,15 @@ impl AsyncWriter {
             return Err(cancelled_or_err(&self.state));
         }
         let seq = *seq_guard;
-        if self.format == FormatKind::Poscar && seq >= 1 {
-            let err = StrucioError::InvalidData(
-                "POSCAR AsyncWriter accepts at most 1 frame".to_string(),
-            );
+        if matches!(self.format, FormatKind::Poscar | FormatKind::Xsd) && seq >= 1 {
+            let label = if self.format == FormatKind::Poscar {
+                "POSCAR"
+            } else {
+                "XSD"
+            };
+            let err = StrucioError::InvalidData(format!(
+                "{label} AsyncWriter accepts at most 1 frame"
+            ));
             return Err(PushError::Failed(Arc::new(err)));
         }
         send_with_policy(

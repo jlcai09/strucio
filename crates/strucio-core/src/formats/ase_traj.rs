@@ -44,6 +44,7 @@ struct SharedHeader {
 }
 
 /// Indexed O(1) random-access reader for ASE ULM v3 `.traj` files.
+#[derive(Debug)]
 pub struct AseTrajReader {
     path: PathBuf,
     file: File,
@@ -1435,14 +1436,19 @@ fn parse_constraints_field(doc: &Map<String, Value>) -> Result<Option<Vec<Constr
     let Some(val) = doc.get("constraints") else {
         return Ok(None);
     };
+    Ok(Some(parse_constraints_json(val, "ase_traj")?))
+}
+
+/// Parse ASE JSON-encoded constraints (`[{"name": ..., "kwargs": ...}]` or JSON string).
+pub(crate) fn parse_constraints_json(val: &Value, format: &'static str) -> Result<Vec<Constraint>> {
     let arr: Vec<Value> = match val {
         Value::String(s) => serde_json::from_str(s).map_err(|e| {
-            StrucioError::parse("ase_traj", "constraints", format!("invalid JSON: {e}"))
+            StrucioError::parse(format, "constraints", format!("invalid JSON: {e}"))
         })?,
         Value::Array(a) => a.clone(),
         _ => {
             return Err(StrucioError::parse(
-                "ase_traj",
+                format,
                 "constraints",
                 "constraints field must be a JSON string or array",
             ));
@@ -1458,10 +1464,10 @@ fn parse_constraints_field(doc: &Map<String, Value>) -> Result<Option<Vec<Constr
                     let mut indices = Vec::with_capacity(inds.len());
                     for x in inds {
                         let idx = x.as_u64().ok_or_else(|| {
-                            StrucioError::parse("ase_traj", "constraints", "invalid FixAtoms index")
+                            StrucioError::parse(format, "constraints", "invalid FixAtoms index")
                         })?;
                         indices.push(u32::try_from(idx).map_err(|_| {
-                            StrucioError::parse("ase_traj", "constraints", "FixAtoms index overflows u32")
+                            StrucioError::parse(format, "constraints", "FixAtoms index overflows u32")
                         })?);
                     }
                     out.push(Constraint::FixAtoms { indices });
@@ -1492,7 +1498,7 @@ fn parse_constraints_field(doc: &Map<String, Value>) -> Result<Option<Vec<Constr
                         for idx in indices {
                             let idx_u32 = u32::try_from(idx).map_err(|_| {
                                 StrucioError::parse(
-                                    "ase_traj",
+                                    format,
                                     "constraints",
                                     "constraint index overflows u32",
                                 )
@@ -1517,7 +1523,7 @@ fn parse_constraints_field(doc: &Map<String, Value>) -> Result<Option<Vec<Constr
             }
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 fn encode_constraints_json(constraints: &[Constraint]) -> Result<String> {

@@ -78,9 +78,44 @@ impl FormatKind {
         }
     }
 
-    /// True if this format currently has a native reader/writer in `strucio-core`.
+    /// True if this format has a native Phase 1 reader/writer in `strucio-core`.
     pub fn is_implemented_phase1(self) -> bool {
         matches!(self, Self::Xyz | Self::ExtXyz | Self::Poscar | Self::AseTraj)
+    }
+
+    /// True if this format has a native reader in `strucio-core` (with current features).
+    pub fn is_readable(self) -> bool {
+        match self {
+            Self::Xyz
+            | Self::ExtXyz
+            | Self::Poscar
+            | Self::AseTraj
+            | Self::Xsd
+            | Self::Xdatcar
+            | Self::Outcar
+            | Self::Cif
+            | Self::LammpsDump
+            | Self::LammpsData
+            | Self::Cube
+            | Self::Chgcar
+            | Self::VasprunXml
+            | Self::DmolArc
+            | Self::Pdb
+            | Self::Xsf => true,
+            #[cfg(feature = "ase-db")]
+            Self::AseDb => true,
+            #[cfg(not(feature = "ase-db"))]
+            Self::AseDb => false,
+            Self::FlashTraj => false,
+        }
+    }
+
+    /// True if this format has a native writer in `strucio-core`.
+    pub fn is_writable(self) -> bool {
+        matches!(
+            self,
+            Self::Xyz | Self::ExtXyz | Self::Poscar | Self::AseTraj | Self::Xsd
+        )
     }
 }
 

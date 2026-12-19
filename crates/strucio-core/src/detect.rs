@@ -77,10 +77,13 @@ pub fn detect_format(path: &Path) -> Option<FormatKind> {
     if stripped.ends_with(".cif") {
         return Some(FormatKind::Cif);
     }
-    if stripped.ends_with(".dump") {
+    if stripped.ends_with(".dump") || stripped.ends_with(".lammpstrj") || lower.starts_with("dump.") {
         return Some(FormatKind::LammpsDump);
     }
-    if stripped.ends_with(".lammps") {
+    if stripped.ends_with(".lammps")
+        || stripped.ends_with(".lammpsdata")
+        || stripped.ends_with(".lmp")
+    {
         return Some(FormatKind::LammpsData);
     }
     if stripped.ends_with(".cube") || stripped.ends_with(".cub") {
