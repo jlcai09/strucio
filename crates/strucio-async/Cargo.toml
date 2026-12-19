@@ -1,0 +1,17 @@
+[package]
+name = "strucio-async"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded 3-stage asynchronous structure export pipeline and streaming writer for strucio."
+
+[dependencies]
+strucio-core.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-queue.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "strucio-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Binary wire protocol (CWB1/CWS1 + qdelta16-split-v1) codec for ChemSSH interoperability."
+
+[dependencies]
+strucio-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

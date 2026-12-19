@@ -1,0 +1,19 @@
+[package]
+name = "strucio-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PyO3 + NumPy Python bindings for strucio."
+
+[lib]
+name = "_strucio"
+crate-type = ["cdylib"]
+
+[dependencies]
+strucio-core.workspace = true
+strucio-async.workspace = true
+strucio-wire.workspace = true
+pyo3 = { workspace = true, features = ["abi3-py311"] }
+numpy.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "strucio"
+version = "0.1.0"
+description = "High-performance computational chemistry structure parser and asynchronous exporter powered by Rust."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+ase = ["ase>=3.22", "numpy>=1.24"]
+dev = ["pytest>=7.4", "ase>=3.22", "numpy>=1.24"]
+
+[tool.maturin]
+manifest-path = "crates/strucio-py/Cargo.toml"
+python-source = "python"
+module-name = "strucio._strucio"
+features = ["pyo3/extension-module", "pyo3/abi3-py311"]
+strip = true

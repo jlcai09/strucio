@@ -1,0 +1,23 @@
+[package]
+name = "strucio-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone high-performance CLI for inspecting, slicing, and converting chemical structures."
+
+[[bin]]
+name = "strucio"
+path = "src/main.rs"
+
+[dependencies]
+strucio-core.workspace = true
+strucio-async.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
