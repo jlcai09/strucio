@@ -519,7 +519,7 @@ impl Frame {
     }
 }
 
-/// Fixed-topology `f32` batch for fast streaming / ChemSSH preview transport (`CWB1`/`CWS1`).
+/// Fixed-topology `f32` batch for fast streaming preview transport (`CWB1`/`CWS1`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameBatchF32 {
     pub count: usize,

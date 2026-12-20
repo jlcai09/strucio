@@ -1,7 +1,7 @@
-//! Cell geometry helpers and `fmax` calculation matching ChemSSH / ASE conventions.
+//! Cell geometry helpers and `fmax` calculation matching ASE conventions.
 
 /// Compute `max_i ||F_i||_2` in `f64`, optionally excluding `fixed_indices`.
-/// Returns `None` if empty, all atoms fixed, or result is non-finite (matches `_force_max` in ChemSSH).
+/// Returns `None` if empty, all atoms fixed, or result is non-finite.
 pub fn compute_fmax(forces: &[f64], n_atoms: usize, fixed_indices: &[usize]) -> Option<f64> {
     let expected = n_atoms.checked_mul(3)?;
     if n_atoms == 0 || forces.len() != expected {

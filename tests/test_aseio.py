@@ -53,8 +53,6 @@ def _make_frames(n: int = 6) -> list[Atoms]:
 
 def test_import_strucio_and_aseio_stays_lazy():
     env = os.environ.copy()
-    py_root = str(Path(__file__).resolve().parents[1] / "python")
-    env["PYTHONPATH"] = py_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run(
         [
             sys.executable,

@@ -2,7 +2,7 @@
 
 High-performance computational chemistry structure parser, asynchronous exporter, CLI, and Python/ASE library written in Rust (`edition = 2024`, `rust-version = 1.88`, Python `abi3-py311` >= 3.11).
 
-`strucio` focuses strictly on structure/trajectory parsing, indexing, geometry metrics, async atomic export, and pure-bytes wire serialization. SSH transport, authentication, and remote execution live outside this repository (e.g. `chemssh`).
+`strucio` focuses strictly on structure/trajectory parsing, indexing, geometry metrics, async atomic export, and pure-bytes wire serialization.
 
 ## Workspace Crates
 

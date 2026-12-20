@@ -85,7 +85,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Encode a fixed-topology trajectory into ChemSSH CWB1 or streaming CWS1 bytes.
+    /// Encode a fixed-topology trajectory into CWB1 or streaming CWS1 bytes.
     DumpWire {
         input: PathBuf,
         output: PathBuf,

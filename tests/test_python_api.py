@@ -249,7 +249,6 @@ def test_import_has_no_eager_numpy_or_ase():
     import sys
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = "python"
     proc = subprocess.run(
         [
             sys.executable,

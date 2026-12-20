@@ -1,7 +1,7 @@
-//! Pure-bytes ChemSSH wire protocol codec (`CWB1` / `CWS1` + `qdelta16-split-v1`).
+//! Pure-bytes binary wire protocol codec (`CWB1` / `CWS1` + `qdelta16-split-v1`).
 //!
-//! Matches ChemSSH's binary layout byte-for-byte without any SSH, HTTP, or async-runtime
-//! dependencies so it can be embedded directly in CLI tools, `chemssh-launcher`, or Python.
+//! Zero network, HTTP, or async-runtime dependencies so it can be embedded
+//! directly in CLI tools, desktop apps, or Python bindings.
 
 use std::collections::BTreeMap;
 
@@ -335,7 +335,7 @@ fn validate_batch(batch: &FrameBatchF32, frame_indices: Option<&[i32]>) -> Resul
     Ok(())
 }
 
-/// Encode a fixed-topology `FrameBatchF32` into a ChemSSH-compatible `CWB1` payload.
+/// Encode a fixed-topology `FrameBatchF32` into a `CWB1` payload.
 pub fn encode_cwb1(
     batch: &FrameBatchF32,
     meta: &Cwb1Meta<'_>,

@@ -10,7 +10,6 @@ const ULM_MAGIC_B: &[u8; 8] = b"AFFormat";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Detect format using directory magic, file magic bytes, filename tokens, and extensions.
-/// Rules mirror `chemssh/backend/app/services/file_types.py`.
 pub fn detect_format(path: &Path) -> Option<FormatKind> {
     if path.is_dir() {
         let header = path.join("header.bin");
