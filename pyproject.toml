@@ -19,6 +19,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
 ]
 
+[project.urls]
+Homepage = "https://github.com/jlcai09/strucio"
+Repository = "https://github.com/jlcai09/strucio"
+Issues = "https://github.com/jlcai09/strucio/issues"
+
 [project.optional-dependencies]
 ase = ["ase>=3.22", "numpy>=1.24"]
 dev = ["pytest>=7.4", "ase>=3.22", "numpy>=1.24"]

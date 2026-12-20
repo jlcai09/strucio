@@ -1,16 +1,51 @@
 # strucio
 
-High-performance computational chemistry structure parser and asynchronous exporter written in Rust, with a static CLI and PyO3/NumPy Python bindings (`abi3-py311`).
+High-performance computational chemistry structure parser, asynchronous exporter, CLI, and Python/ASE library written in Rust (`edition = 2024`, `rust-version = 1.88`, Python `abi3-py311` >= 3.11).
 
-`strucio` focuses strictly on structure/trajectory parsing, indexing, metrics, async export, and pure-bytes wire serialization. SSH transport, authentication, and remote execution live in `chemssh` / `chemssh-launcher`, which consume `strucio` as a library or CLI.
+`strucio` focuses strictly on structure/trajectory parsing, indexing, geometry metrics, async atomic export, and pure-bytes wire serialization. SSH transport, authentication, and remote execution live outside this repository (e.g. `chemssh`).
 
 ## Workspace Crates
 
-- `strucio-core`: Pure Rust synchronous core (`Frame`, `Constraint`, `Volume`, `CancelToken`, format auto-detection, geometry metrics). **Implemented in Step 1**: `XYZ`/`extxyz` & `POSCAR` parsers/writers. **Planned**: `ASE .traj` ULM (Step 2), additional formats (Phase 2+).
-- `strucio-async`: Bounded 3-stage asynchronous export pipeline (`ExportJob`, `AsyncWriter`, backpressure, atomic temp-file publish, `gzip`/`zlib-rs` & `zstd` compression) — *stub, planned for Step 3*.
-- `strucio-wire`: Pure-bytes binary wire protocol codec (`CWB1` / `CWS1`, `raw` and `qdelta16-split-v1`) for ChemSSH; no network or SSH code — *stub, planned for Step 3*.
-- `strucio-cli`: Standalone CLI (`inspect`, `convert`, `slice`, `metrics`) with `mimalloc` on `musl` targets — *stub, planned for Step 3*.
-- `strucio-py`: PyO3 + NumPy (`abi3-py311`, Python >= 3.11) bindings with ASE adapter and `asyncio` integration — *minimal skeleton, planned for Step 4*.
+| Crate | crates.io | Purpose |
+| --- | --- | --- |
+| `strucio-core` | yes | Pure Rust synchronous core: `Frame`, `FrameBatchF32`, `Constraint`, `Volume`, `AnyReader`, `CancelToken`, format detection, geometry metrics, atomic export. |
+| `strucio-async` | yes | Bounded 3-stage asynchronous export pipeline (`ExportJob`, `AsyncWriter`, backpressure, `zlib-rs` gzip & `zstd` compression, atomic publish). |
+| `strucio-wire` | yes | Pure-bytes binary wire codec (`CWB1` / `CWS1`, `raw` and `qdelta16-split-v1`). |
+| `strucio-cli` | yes | Standalone CLI (`info`, `energies`, `convert`, `slice`, `dump-wire`) with `mimalloc` on `musl` targets. |
+| `strucio-py` | `publish = false` | PyO3 + NumPy (`abi3-py311`) extension module published to PyPI via `maturin`. |
+
+## Supported Formats
+
+- **Read & Write**: `extxyz` / `xyz`, `POSCAR` / `CONTCAR` (`vasp`), ASE `.traj` (ULM v3), Materials Studio `.xsd`
+- **Read-only**: ASE `.db` (SQLite, `ase-db` feature enabled by default), `XDATCAR`, `OUTCAR`, `vasprun.xml`, `CIF`, `PDB`, `LAMMPS` (`dump` / `data`), `Gaussian Cube`, `CHGCAR` / `LOCPOT` / `ELFCAR`, `XSF`, DMol `.arc`
+
+## Python Usage
+
+`strucio` separates its zero-dependency native `Frame` API from its optional ASE drop-in layer:
+
+```python
+# Zero-dependency native Frame API (does not import numpy or ase)
+import strucio
+
+reader = strucio.open("md.traj")
+frame = strucio.read("md.traj", index=-1)
+strucio.write("out.extxyz", (reader[i] for i in range(len(reader))), compress="zstd")
+```
+
+```python
+# Drop-in replacement for `from ase.io import read, iread, write`
+from strucio.aseio import iread, read, write
+
+atoms = read("md.traj")              # returns ase.Atoms (last frame)
+subset = read("md.extxyz@0:10:2")    # supports ASE slice & @index syntax
+write("out.vasp", atoms, format="vasp", direct=True)
+```
+
+Install ASE interoperability extras with:
+
+```bash
+pip install "strucio[ase]"
+```
 
 ## Build & Test
 
@@ -18,3 +53,14 @@ High-performance computational chemistry structure parser and asynchronous expor
 cargo test --workspace
 cargo build --release -p strucio-cli
 ```
+
+Python development build and tests:
+
+```bash
+maturin develop --release
+pytest tests/
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

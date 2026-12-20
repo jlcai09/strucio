@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
 description = "Standalone high-performance CLI for inspecting, slicing, and converting chemical structures."
+keywords = ["chemistry", "cli", "vasp", "extxyz", "trajectory"]
+categories = ["science", "command-line-utilities"]
 
 [[bin]]
 name = "strucio"

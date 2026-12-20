@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  python:
+    name: Python wheel & pytest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build and test dependencies
+        run: python -m pip install --upgrade pip maturin pytest ase numpy
+      - name: Build and install wheel
+        run: maturin develop --release
+      - name: Check lazy import
+        run: |
+          python -c "
+          import sys, strucio, strucio.aseio
+          assert 'numpy' not in sys.modules
+          assert 'ase' not in sys.modules
+          "
+      - name: Run pytest suite
+        run: python -m pytest -v tests/

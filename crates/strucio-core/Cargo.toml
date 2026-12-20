@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
 description = "Core Rust data model, format parsers/writers, and trajectory indexing for strucio."
+keywords = ["chemistry", "materials", "vasp", "extxyz", "trajectory"]
+categories = ["science", "parsing"]
 
 [features]
 default = ["ase-db"]

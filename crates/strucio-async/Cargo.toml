@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
 description = "Bounded 3-stage asynchronous structure export pipeline and streaming writer for strucio."
+keywords = ["chemistry", "trajectory", "export", "async", "compression"]
+categories = ["science", "concurrency"]
 
 [dependencies]
 strucio-core.workspace = true

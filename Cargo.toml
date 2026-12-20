@@ -14,12 +14,13 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/jlcai09/strucio"
+readme = "README.md"
 authors = ["jlcai"]
 
 [workspace.dependencies]
-strucio-core = { path = "crates/strucio-core" }
-strucio-async = { path = "crates/strucio-async" }
-strucio-wire = { path = "crates/strucio-wire" }
+strucio-core = { path = "crates/strucio-core", version = "0.1.0" }
+strucio-async = { path = "crates/strucio-async", version = "0.1.0" }
+strucio-wire = { path = "crates/strucio-wire", version = "0.1.0" }
 
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
