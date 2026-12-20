@@ -36,7 +36,9 @@ jobs:
       - name: Install build and test dependencies
         run: python -m pip install --upgrade pip maturin pytest ase numpy
       - name: Build and install wheel
-        run: maturin develop --release
+        run: |
+          maturin build --release --out dist
+          python -m pip install --force-reinstall dist/*.whl
       - name: Check lazy import
         run: |
           python -c "
