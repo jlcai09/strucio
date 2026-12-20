@@ -8,6 +8,7 @@ High-performance computational chemistry structure parser, asynchronous exporter
 
 | Crate | crates.io | Purpose |
 | --- | --- | --- |
+| `strucio` | yes | Unified facade crate (`cargo add strucio`): re-exports `strucio-core` at root, plus `async_io` (`async` feature) and `wire` (`wire` feature). |
 | `strucio-core` | yes | Pure Rust synchronous core: `Frame`, `FrameBatchF32`, `Constraint`, `Volume`, `AnyReader`, `CancelToken`, format detection, geometry metrics, atomic export. |
 | `strucio-async` | yes | Bounded 3-stage asynchronous export pipeline (`ExportJob`, `AsyncWriter`, backpressure, `zlib-rs` gzip & `zstd` compression, atomic publish). |
 | `strucio-wire` | yes | Pure-bytes binary wire codec (`CWB1` / `CWS1`, `raw` and `qdelta16-split-v1`). |
@@ -46,6 +47,8 @@ Install ASE interoperability extras with:
 ```bash
 pip install "strucio[ase]"
 ```
+
+Prebuilt PyPI wheels use Python's Stable ABI (`cp311-abi3`), so a single wheel per platform works natively on CPython **3.11, 3.12, 3.13, and newer** — no separate per-version wheel is needed.
 
 ## Build & Test
 

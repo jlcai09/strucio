@@ -199,5 +199,6 @@ jobs:
           wait_for_crate strucio-async
           wait_for_crate strucio-wire
 
-          # Tier 3: standalone CLI binary (strucio-py is shipped to PyPI via maturin)
+          # Tier 3: standalone CLI binary and unified facade crate (strucio-py is shipped to PyPI via maturin)
           cargo publish --locked -p strucio-cli
+          cargo publish --locked -p strucio
