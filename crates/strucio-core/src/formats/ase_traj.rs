@@ -23,7 +23,8 @@ use crate::error::{Result, StrucioError};
 use crate::io::{CancelToken, ParseWarning, ScanReport, read_at_exact};
 use crate::metrics::compute_fmax;
 use crate::model::{
-    ArrayData, Constraint, FormatKind, Frame, MetaValue, fixed_indices_for_constraints,
+    ArrayData, Constraint, FormatKind, Frame, FrameBatchF32, MetaValue,
+    fixed_indices_for_constraints,
 };
 
 const ULM_MAGIC: &[u8; 8] = b"- of Ulm";
@@ -247,7 +248,7 @@ impl AseTrajReader {
         &self.path
     }
 
-    fn read_item_json(&self, idx: usize) -> Result<Map<String, Value>> {
+    fn read_item_json_into(&self, idx: usize, buf: &mut Vec<u8>) -> Result<Map<String, Value>> {
         let off = self.offsets[idx];
         let mut len_buf = [0u8; 8];
         read_at_exact(&self.file, off, &mut len_buf).map_err(|e| StrucioError::io(&self.path, e))?;
@@ -282,14 +283,15 @@ impl AseTrajReader {
                 format!("JSON block ({json_start}..{json_end}) exceeds file length {}", self.file_len),
             ));
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(json_len).map_err(|_| {
-            StrucioError::parse("ase_traj", format!("frame {idx}"), "JSON buffer allocation failed")
-        })?;
+        if buf.len() < json_len {
+            buf.try_reserve_exact(json_len - buf.len()).map_err(|_| {
+                StrucioError::parse("ase_traj", format!("frame {idx}"), "JSON buffer allocation failed")
+            })?;
+        }
         buf.resize(json_len, 0);
-        read_at_exact(&self.file, json_start, &mut buf)
+        read_at_exact(&self.file, json_start, buf)
             .map_err(|e| StrucioError::io(&self.path, e))?;
-        let val: Value = serde_json::from_slice(&buf).map_err(|e| {
+        let val: Value = serde_json::from_slice(buf).map_err(|e| {
             StrucioError::parse("ase_traj", format!("frame {idx}"), format!("invalid JSON: {e}"))
         })?;
         match val {
@@ -300,6 +302,11 @@ impl AseTrajReader {
                 "ULM frame JSON must be an object",
             )),
         }
+    }
+
+    fn read_item_json(&self, idx: usize) -> Result<Map<String, Value>> {
+        let mut buf = Vec::new();
+        self.read_item_json_into(idx, &mut buf)
     }
 
     /// Read a single frame by index (supports Python-style negative indexing).
@@ -485,6 +492,322 @@ impl AseTrajReader {
             out.push(fe);
         }
         Ok(out)
+    }
+
+    /// Fast batch reader returning a fixed-topology `FrameBatchF32` for `CWB1`/`CWS1` streaming.
+    ///
+    /// Reuses scratch buffers across frames, narrows positions directly from raw LE bytes to `f32`,
+    /// computes `fmax` directly from raw LE force bytes without allocating `Vec<f64>`, and skips
+    /// unused fields (`velocities`, `momenta`, `magmoms`, `charges`, `stress`, `info`, `arrays`).
+    /// Returns `Ok(None)` if `indices` is empty or topology (`numbers`, `pbc`) varies across frames.
+    pub fn read_batch_f32(&self, indices: &[usize], exclude_fixed: bool) -> Result<Option<FrameBatchF32>> {
+        let count = indices.len();
+        if count == 0 {
+            return Ok(None);
+        }
+        for &i in indices {
+            if i >= self.offsets.len() {
+                return Err(StrucioError::IndexOutOfBounds {
+                    index: i as i64,
+                    len: self.offsets.len(),
+                });
+            }
+        }
+
+        let mut json_buf = Vec::new();
+        let mut pos_raw_buf = Vec::new();
+        let mut frc_raw_buf = Vec::new();
+
+        // First pass: resolve topology from indices[0].
+        let first_doc = self.read_item_json_into(indices[0], &mut json_buf)?;
+        let first_le = is_little_endian(&first_doc);
+        let (first_numbers, first_pbc, first_fixed): (Vec<i32>, [bool; 3], Vec<usize>) =
+            if first_doc.contains_key("numbers.") || first_doc.contains_key("numbers") {
+                let h = parse_shared_header(&self.file, self.file_len, &self.path, &first_doc, first_le)?;
+                let fx = if exclude_fixed && !h.constraints.is_empty() {
+                    fixed_indices_for_constraints(&h.constraints, h.numbers.len())
+                } else {
+                    Vec::new()
+                };
+                (h.numbers, h.pbc, fx)
+            } else if let Some(ref h0) = self.header0 {
+                let fx = if exclude_fixed && !h0.constraints.is_empty() {
+                    fixed_indices_for_constraints(&h0.constraints, h0.numbers.len())
+                } else {
+                    Vec::new()
+                };
+                (h0.numbers.clone(), h0.pbc, fx)
+            } else {
+                return Err(StrucioError::parse(
+                    "ase_traj",
+                    format!("frame {}", indices[0]),
+                    "frame missing atomic numbers and no shared header found",
+                ));
+            };
+
+        for (i, &z) in first_numbers.iter().enumerate() {
+            if !(0..=118).contains(&z) {
+                return Err(StrucioError::InvalidData(format!(
+                    "atomic number {z} at atom {i} is outside valid range 0..=118"
+                )));
+            }
+        }
+        let n_atoms = first_numbers.len();
+        let pos_stride = n_atoms
+            .checked_mul(3)
+            .ok_or_else(|| StrucioError::InvalidData("batch atom count overflow".to_string()))?;
+        let total_atoms = count
+            .checked_mul(n_atoms)
+            .ok_or_else(|| StrucioError::InvalidData("batch atom count overflow".to_string()))?;
+        let total_pos = total_atoms
+            .checked_mul(3)
+            .ok_or_else(|| StrucioError::InvalidData("batch positions capacity overflow".to_string()))?;
+        let total_cells = count
+            .checked_mul(9)
+            .ok_or_else(|| StrucioError::InvalidData("batch cells capacity overflow".to_string()))?;
+
+        let header0_fixed = if exclude_fixed {
+            self.header0
+                .as_ref()
+                .filter(|h0| !h0.constraints.is_empty())
+                .map(|h0| fixed_indices_for_constraints(&h0.constraints, h0.numbers.len()))
+        } else {
+            None
+        };
+
+        let mut positions = vec![0.0f32; total_pos];
+        let mut cells = vec![0.0f32; total_cells];
+        let mut energy = Vec::with_capacity(count);
+        let mut fmax = Vec::with_capacity(count);
+        let mut tags: Option<Vec<i32>> = None;
+        let mut fixed_mask: Option<Vec<u8>> = None;
+        let mut fixed_flags_scratch;
+
+        for (slot, &frame_idx) in indices.iter().enumerate() {
+            let own_doc;
+            let doc = if slot == 0 {
+                &first_doc
+            } else {
+                own_doc = self.read_item_json_into(frame_idx, &mut json_buf)?;
+                &own_doc
+            };
+            let little_endian = is_little_endian(doc);
+
+            let frame_fixed: &[usize] = if slot == 0 {
+                &first_fixed
+            } else if doc.contains_key("numbers.") || doc.contains_key("numbers") {
+                let h = parse_shared_header(&self.file, self.file_len, &self.path, doc, little_endian)?;
+                if h.numbers != first_numbers || h.pbc != first_pbc {
+                    return Ok(None);
+                }
+                if exclude_fixed && !h.constraints.is_empty() {
+                    fixed_flags_scratch = fixed_indices_for_constraints(&h.constraints, n_atoms);
+                    &fixed_flags_scratch
+                } else {
+                    &[]
+                }
+            } else if let Some(ref h0) = self.header0 {
+                if h0.numbers != first_numbers || h0.pbc != first_pbc {
+                    return Ok(None);
+                }
+                header0_fixed.as_deref().unwrap_or(&[])
+            } else {
+                return Err(StrucioError::parse(
+                    "ase_traj",
+                    format!("frame {frame_idx}"),
+                    "frame missing atomic numbers and no shared header found",
+                ));
+            };
+
+            // Positions -> direct f32 into output slice.
+            let pos_dst = &mut positions[slot * pos_stride..(slot + 1) * pos_stride];
+            if let Some(v) = doc.get("positions.") {
+                let meta = parse_ndarray_meta(v)?;
+                if meta.shape.as_slice() != [n_atoms, 3] {
+                    return Err(StrucioError::parse(
+                        "ase_traj",
+                        "positions",
+                        format!("shape mismatch: expected [{n_atoms}, 3], got {:?}", meta.shape),
+                    ));
+                }
+                match (meta.dtype.as_str(), little_endian) {
+                    ("float64" | "<f8", true) => {
+                        read_ndarray_bytes_into(
+                            &self.file,
+                            self.file_len,
+                            &self.path,
+                            &meta,
+                            8,
+                            &mut pos_raw_buf,
+                        )?;
+                        for (dst, ch) in pos_dst.iter_mut().zip(pos_raw_buf.chunks_exact(8)) {
+                            *dst = f64::from_le_bytes(ch.try_into().unwrap()) as f32;
+                        }
+                    }
+                    ("float32" | "<f4", true) => {
+                        read_ndarray_bytes_into(
+                            &self.file,
+                            self.file_len,
+                            &self.path,
+                            &meta,
+                            4,
+                            &mut pos_raw_buf,
+                        )?;
+                        for (dst, ch) in pos_dst.iter_mut().zip(pos_raw_buf.chunks_exact(4)) {
+                            *dst = f32::from_le_bytes(ch.try_into().unwrap());
+                        }
+                    }
+                    _ => {
+                        let vals = read_f64_vec_from_meta(&self.file, self.file_len, &self.path, &meta, little_endian)?;
+                        for (dst, val) in pos_dst.iter_mut().zip(vals) {
+                            *dst = val as f32;
+                        }
+                    }
+                }
+            } else {
+                let vals = read_f64_field(
+                    &self.file,
+                    self.file_len,
+                    &self.path,
+                    doc,
+                    "positions",
+                    little_endian,
+                    Some(&[n_atoms, 3]),
+                )?
+                .ok_or_else(|| {
+                    StrucioError::parse("ase_traj", format!("frame {frame_idx}"), "missing positions")
+                })?;
+                for (dst, val) in pos_dst.iter_mut().zip(vals) {
+                    *dst = val as f32;
+                }
+            }
+
+            // Cell.
+            let cell = read_cell_field(&self.file, self.file_len, &self.path, doc, little_endian)?;
+            if let Some(c) = cell
+                && c.iter().any(|v| !v.is_finite())
+            {
+                return Err(StrucioError::InvalidData(
+                    "cell contains non-finite values".to_string(),
+                ));
+            }
+            let c_vals = cell.unwrap_or([0.0; 9]);
+            let cell_dst = &mut cells[slot * 9..(slot + 1) * 9];
+            for (dst, v) in cell_dst.iter_mut().zip(c_vals) {
+                *dst = v as f32;
+            }
+
+            // Tags (only allocated if any frame provides tags).
+            if doc.contains_key("tags.") || doc.contains_key("tags") {
+                if let Some(t) = read_i32_field(&self.file, self.file_len, &self.path, doc, "tags", little_endian, n_atoms)? {
+                    if t.len() != n_atoms {
+                        return Err(StrucioError::parse(
+                            "ase_traj",
+                            "tags",
+                            format!("length mismatch: expected {n_atoms}, got {}", t.len()),
+                        ));
+                    }
+                    let buf = tags.get_or_insert_with(|| vec![0i32; total_atoms]);
+                    buf[slot * n_atoms..(slot + 1) * n_atoms].copy_from_slice(&t);
+                }
+            }
+
+            // Fixed mask (only allocated if any frame has fixed atoms).
+            if !frame_fixed.is_empty() {
+                let buf = fixed_mask.get_or_insert_with(|| vec![0u8; total_atoms]);
+                let base = slot * n_atoms;
+                for &idx in frame_fixed {
+                    if idx < n_atoms {
+                        buf[base + idx] = 1;
+                    }
+                }
+            }
+
+            // Energy + fmax directly from raw LE bytes.
+            let mut e_val: Option<f64> = None;
+            let mut fmax_val: Option<f64> = None;
+            if let Some(calc) = doc.get("calculator.").and_then(Value::as_object) {
+                let calc_le = calc
+                    .get("_little_endian")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(little_endian);
+                let e = calc.get("energy").and_then(Value::as_f64);
+                let fe = calc.get("free_energy").and_then(Value::as_f64);
+                e_val = e.or(fe);
+
+                if let Some(fv) = calc.get("forces.") {
+                    let meta = parse_ndarray_meta(fv)?;
+                    if meta.shape.as_slice() != [n_atoms, 3] {
+                        return Err(StrucioError::parse(
+                            "ase_traj",
+                            "forces",
+                            format!("shape mismatch: expected [{n_atoms}, 3], got {:?}", meta.shape),
+                        ));
+                    }
+                    fmax_val = match (meta.dtype.as_str(), calc_le) {
+                        ("float64" | "<f8", true) => {
+                            read_ndarray_bytes_into(
+                                &self.file,
+                                self.file_len,
+                                &self.path,
+                                &meta,
+                                8,
+                                &mut frc_raw_buf,
+                            )?;
+                            compute_fmax_from_raw_f64_le(&frc_raw_buf, n_atoms, frame_fixed)
+                        }
+                        ("float32" | "<f4", true) => {
+                            read_ndarray_bytes_into(
+                                &self.file,
+                                self.file_len,
+                                &self.path,
+                                &meta,
+                                4,
+                                &mut frc_raw_buf,
+                            )?;
+                            compute_fmax_from_raw_f32_le(&frc_raw_buf, n_atoms, frame_fixed)
+                        }
+                        _ => {
+                            let forces = read_f64_vec_from_meta(
+                                &self.file,
+                                self.file_len,
+                                &self.path,
+                                &meta,
+                                calc_le,
+                            )?;
+                            compute_fmax(&forces, n_atoms, frame_fixed)
+                        }
+                    };
+                } else if calc.contains_key("forces")
+                    && let Some(forces) = read_f64_field(
+                        &self.file,
+                        self.file_len,
+                        &self.path,
+                        calc,
+                        "forces",
+                        calc_le,
+                        Some(&[n_atoms, 3]),
+                    )?
+                {
+                    fmax_val = compute_fmax(&forces, n_atoms, frame_fixed);
+                }
+            }
+            energy.push(e_val.map(|v| v as f32).unwrap_or(f32::NAN));
+            fmax.push(fmax_val.map(|v| v as f32).unwrap_or(f32::NAN));
+        }
+
+        Ok(Some(FrameBatchF32 {
+            count,
+            n_atoms,
+            positions,
+            cells,
+            tags,
+            fixed_mask,
+            energy,
+            fmax,
+            numbers: first_numbers,
+            pbc: first_pbc,
+        }))
     }
 
     /// Compute `fmax` across all frames using the shared fixed-atom exclusion semantics.
@@ -1012,13 +1335,14 @@ fn parse_ndarray_meta(val: &Value) -> Result<ArrayMeta> {
     })
 }
 
-fn read_ndarray_bytes(
+fn read_ndarray_bytes_into(
     file: &File,
     file_len: u64,
     path: &Path,
     meta: &ArrayMeta,
     elem_size: usize,
-) -> Result<Vec<u8>> {
+    raw: &mut Vec<u8>,
+) -> Result<()> {
     let mut count: usize = 1;
     for &d in &meta.shape {
         count = count
@@ -1045,12 +1369,129 @@ fn read_ndarray_bytes(
             format!("array ({}..{end}) exceeds file length {file_len}", meta.offset),
         ));
     }
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(byte_len)
-        .map_err(|_| StrucioError::parse("ase_traj", "ndarray", "allocation failed"))?;
+    if raw.len() < byte_len {
+        raw.try_reserve_exact(byte_len - raw.len())
+            .map_err(|_| StrucioError::parse("ase_traj", "ndarray", "allocation failed"))?;
+    }
     raw.resize(byte_len, 0);
-    read_at_exact(file, meta.offset, &mut raw).map_err(|e| StrucioError::io(path, e))?;
+    read_at_exact(file, meta.offset, raw).map_err(|e| StrucioError::io(path, e))?;
+    Ok(())
+}
+
+fn read_ndarray_bytes(
+    file: &File,
+    file_len: u64,
+    path: &Path,
+    meta: &ArrayMeta,
+    elem_size: usize,
+) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    read_ndarray_bytes_into(file, file_len, path, meta, elem_size, &mut raw)?;
     Ok(raw)
+}
+
+fn compute_fmax_from_raw_f64_le(raw: &[u8], n_atoms: usize, fixed_indices: &[usize]) -> Option<f64> {
+    if n_atoms == 0 || raw.len() != n_atoms.checked_mul(24)? {
+        return None;
+    }
+    let mut max_sq = -1.0_f64;
+    let mut has_movable = false;
+    if fixed_indices.is_empty() {
+        for ch in raw.chunks_exact(24) {
+            let fx = f64::from_le_bytes(ch[0..8].try_into().unwrap());
+            let fy = f64::from_le_bytes(ch[8..16].try_into().unwrap());
+            let fz = f64::from_le_bytes(ch[16..24].try_into().unwrap());
+            let sq = fx * fx + fy * fy + fz * fz;
+            if !sq.is_finite() {
+                return None;
+            }
+            if sq > max_sq {
+                max_sq = sq;
+            }
+            has_movable = true;
+        }
+    } else {
+        let mut fixed = vec![false; n_atoms];
+        for &idx in fixed_indices {
+            if idx < n_atoms {
+                fixed[idx] = true;
+            }
+        }
+        for (is_fixed, ch) in fixed.into_iter().zip(raw.chunks_exact(24)) {
+            if is_fixed {
+                continue;
+            }
+            let fx = f64::from_le_bytes(ch[0..8].try_into().unwrap());
+            let fy = f64::from_le_bytes(ch[8..16].try_into().unwrap());
+            let fz = f64::from_le_bytes(ch[16..24].try_into().unwrap());
+            let sq = fx * fx + fy * fy + fz * fz;
+            if !sq.is_finite() {
+                return None;
+            }
+            if sq > max_sq {
+                max_sq = sq;
+            }
+            has_movable = true;
+        }
+    }
+    if !has_movable || max_sq < 0.0 {
+        None
+    } else {
+        let out = max_sq.sqrt();
+        out.is_finite().then_some(out)
+    }
+}
+
+fn compute_fmax_from_raw_f32_le(raw: &[u8], n_atoms: usize, fixed_indices: &[usize]) -> Option<f64> {
+    if n_atoms == 0 || raw.len() != n_atoms.checked_mul(12)? {
+        return None;
+    }
+    let mut max_sq = -1.0_f64;
+    let mut has_movable = false;
+    if fixed_indices.is_empty() {
+        for ch in raw.chunks_exact(12) {
+            let fx = f32::from_le_bytes(ch[0..4].try_into().unwrap()) as f64;
+            let fy = f32::from_le_bytes(ch[4..8].try_into().unwrap()) as f64;
+            let fz = f32::from_le_bytes(ch[8..12].try_into().unwrap()) as f64;
+            let sq = fx * fx + fy * fy + fz * fz;
+            if !sq.is_finite() {
+                return None;
+            }
+            if sq > max_sq {
+                max_sq = sq;
+            }
+            has_movable = true;
+        }
+    } else {
+        let mut fixed = vec![false; n_atoms];
+        for &idx in fixed_indices {
+            if idx < n_atoms {
+                fixed[idx] = true;
+            }
+        }
+        for (is_fixed, ch) in fixed.into_iter().zip(raw.chunks_exact(12)) {
+            if is_fixed {
+                continue;
+            }
+            let fx = f32::from_le_bytes(ch[0..4].try_into().unwrap()) as f64;
+            let fy = f32::from_le_bytes(ch[4..8].try_into().unwrap()) as f64;
+            let fz = f32::from_le_bytes(ch[8..12].try_into().unwrap()) as f64;
+            let sq = fx * fx + fy * fy + fz * fz;
+            if !sq.is_finite() {
+                return None;
+            }
+            if sq > max_sq {
+                max_sq = sq;
+            }
+            has_movable = true;
+        }
+    }
+    if !has_movable || max_sq < 0.0 {
+        None
+    } else {
+        let out = max_sq.sqrt();
+        out.is_finite().then_some(out)
+    }
 }
 
 fn read_i32_vec_from_meta(
@@ -2011,5 +2452,65 @@ mod tests {
         let err = r.read_frame(0).err().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("shape mismatch"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn read_batch_f32_matches_read_frame_and_detects_variable_topology() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch_fixed.traj");
+        let mut w = AseTrajWriter::create(&path).unwrap();
+        for i in 0..4usize {
+            let off = i as f64 * 0.25;
+            let mut f = Frame::new(
+                vec![6, 1, 8],
+                vec![
+                    off, 0.1, 0.2,
+                    1.0, off, 0.3,
+                    0.4, 0.5, off + 1.0,
+                ],
+            )
+            .unwrap();
+            f.cell = Some([
+                10.0 + off, 0.0, 0.0,
+                0.0, 10.0, 0.0,
+                0.0, 0.0, 10.0,
+            ]);
+            f.pbc = [true, true, true];
+            f.tags = Some(vec![0, 1, i as i32]);
+            f.constraints = vec![Constraint::FixAtoms { indices: vec![0] }];
+            if i == 1 {
+                f.energy = None;
+                f.free_energy = Some(-12.5);
+            } else {
+                f.energy = Some(-10.0 - i as f64);
+            }
+            f.forces = Some(vec![
+                100.0, 0.0, 0.0, // fixed atom 0 must be excluded from fmax
+                0.0, 3.0, 4.0,   // norm = 5.0
+                0.0, 0.0, i as f64,
+            ]);
+            w.write_frame(&f).unwrap();
+        }
+        w.finish().unwrap();
+
+        let r = AseTrajReader::open(&path, None).unwrap();
+        let idxs = [0, 2, 3, 1];
+        let batch = r.read_batch_f32(&idxs, true).unwrap().expect("uniform batch");
+        let frames: Vec<Frame> = idxs.iter().map(|&i| r.read_frame(i as i64).unwrap()).collect();
+        let expected = FrameBatchF32::from_frames(&frames).unwrap();
+        assert_eq!(batch, expected);
+        assert_eq!(batch.energy[3], -12.5);
+        assert_eq!(batch.fmax[0], 5.0);
+        assert_eq!(batch.fmax[1], 5.0);
+        assert!(r.read_batch_f32(&[], true).unwrap().is_none());
+
+        // Variable topology must return Ok(None) so callers fall back to variable-atoms-v1.
+        let vpath = dir.path().join("batch_var.traj");
+        let mut vw = AseTrajWriter::create(&vpath).unwrap();
+        vw.write_frame(&Frame::new(vec![1, 8], vec![0.0; 6]).unwrap()).unwrap();
+        vw.write_frame(&Frame::new(vec![6, 1, 8], vec![0.0; 9]).unwrap()).unwrap();
+        vw.finish().unwrap();
+        let vr = AseTrajReader::open(&vpath, None).unwrap();
+        assert!(vr.read_batch_f32(&[0, 1], true).unwrap().is_none());
     }
 }

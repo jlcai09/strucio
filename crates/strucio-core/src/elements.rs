@@ -11,6 +11,23 @@ pub const CHEMICAL_SYMBOLS: [&str; 119] = [
     "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
 ];
 
+const SYMBOL_LOOKUP: [u8; 26 * 27] = {
+    let mut lookup = [u8::MAX; 26 * 27];
+    let mut z = 0;
+    while z < CHEMICAL_SYMBOLS.len() {
+        let symbol = CHEMICAL_SYMBOLS[z].as_bytes();
+        let first = (symbol[0] - b'A') as usize;
+        let second = if symbol.len() == 1 {
+            0
+        } else {
+            1 + (symbol[1] - b'a') as usize
+        };
+        lookup[first * 27 + second] = z as u8;
+        z += 1;
+    }
+    lookup
+};
+
 /// Return canonical element symbol for atomic number `z`, or `"X"` if out of range.
 #[inline]
 pub fn symbol_for_number(z: i32) -> &'static str {
@@ -30,23 +47,20 @@ pub fn number_for_symbol(sym: &str) -> Option<i32> {
     }
     let bytes = s.as_bytes();
     let first = bytes[0].to_ascii_uppercase();
-    if bytes.len() == 1 {
-        let cand = [first];
-        for (z, &el) in CHEMICAL_SYMBOLS.iter().enumerate() {
-            if el.as_bytes() == cand {
-                return Some(z as i32);
-            }
-        }
+    if !first.is_ascii_uppercase() {
         return None;
     }
-    let second = bytes[1].to_ascii_lowercase();
-    let cand = [first, second];
-    for (z, &el) in CHEMICAL_SYMBOLS.iter().enumerate() {
-        if el.as_bytes() == cand {
-            return Some(z as i32);
+    let second = if bytes.len() == 1 {
+        0
+    } else {
+        let second = bytes[1].to_ascii_lowercase();
+        if !second.is_ascii_lowercase() {
+            return None;
         }
-    }
-    None
+        1 + (second - b'a') as usize
+    };
+    let z = SYMBOL_LOOKUP[(first - b'A') as usize * 27 + second];
+    (z != u8::MAX).then_some(z as i32)
 }
 
 /// Standard atomic weights (amu) matching ASE ordering (Z = 0..=118).
@@ -91,6 +105,10 @@ mod tests {
         assert_eq!(number_for_symbol("fe"), Some(26));
         assert_eq!(number_for_symbol("FE"), Some(26));
         assert_eq!(number_for_symbol("o"), Some(8));
+        assert_eq!(number_for_symbol(" Fe "), Some(26));
         assert_eq!(number_for_symbol("Zz"), None);
+        assert_eq!(number_for_symbol("Hh"), None);
+        assert_eq!(number_for_symbol(""), None);
+        assert_eq!(number_for_symbol("é"), None);
     }
 }

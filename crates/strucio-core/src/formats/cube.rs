@@ -137,8 +137,8 @@ impl CubeReader {
             .checked_mul(shape[1])
             .and_then(|v| v.checked_mul(shape[2]))
             .ok_or_else(|| StrucioError::parse("cube", "grid", "grid size overflow"))?;
-        if total_pts > 200_000_000 {
-            return Err(StrucioError::parse("cube", "grid", "grid exceeds 200M voxel safety cap"));
+        if total_pts > 128_000_000 || shape[0].max(shape[1]).max(shape[2]) > 65_536 {
+            return Err(StrucioError::parse("cube", "grid", "grid exceeds preview limits (128M voxels / 65536 axis)"));
         }
         let mut data = Vec::with_capacity(total_pts);
         while data.len() < total_pts {

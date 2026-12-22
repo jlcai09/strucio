@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::elements::number_for_bytes;
 use crate::error::{Result, StrucioError};
@@ -22,9 +23,9 @@ struct XdatcarFrameEntry {
     cell: [f64; 9],
     direct: bool,
     cart_scale: [f64; 3],
-    numbers: Vec<i32>,
+    numbers: Arc<Vec<i32>>,
     step: Option<i64>,
-    comment: String,
+    comment: Arc<str>,
 }
 
 /// Indexed read-only reader for VASP `XDATCAR` trajectories.
@@ -203,64 +204,178 @@ fn parse_species_and_counts(
     Ok(numbers)
 }
 
-fn parse_config_header(line: &str) -> Option<(bool, Option<i64>)> {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let direct = if lower.starts_with("direct") {
+fn parse_config_header_bytes(line: &[u8]) -> Option<(bool, Option<i64>)> {
+    let trimmed = trim_ascii_whitespace(line);
+    let direct = if starts_with_ignore_ascii_case(trimmed, b"direct") {
         true
-    } else if lower.starts_with("cartesian") || lower.starts_with("kart") {
+    } else if starts_with_ignore_ascii_case(trimmed, b"cartesian")
+        || starts_with_ignore_ascii_case(trimmed, b"kart")
+    {
         false
     } else {
         return None;
     };
     let step = trimmed
-        .split('=')
-        .nth(1)
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<i64>().ok());
+        .iter()
+        .position(|&b| b == b'=')
+        .and_then(|eq| {
+            let after = trim_ascii_whitespace(&trimmed[eq + 1..]);
+            let tok_end = after
+                .iter()
+                .position(|b| b.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            std::str::from_utf8(&after[..tok_end]).ok()?.parse::<i64>().ok()
+        });
     Some((direct, step))
+}
+
+#[inline]
+fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len()
+        && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+/// Skip `n` newline-delimited lines from `br`, advancing `cursor` and `line_no`,
+/// and returning `true` if all `n` lines exist and each contains at least 3 tokens.
+fn skip_coord_lines(
+    br: &mut BufReader<File>,
+    path: &Path,
+    n: usize,
+    cursor: &mut u64,
+    line_no: &mut usize,
+) -> Result<bool> {
+    let mut lines_done = 0usize;
+    let mut in_tok = false;
+    let mut tok_count = 0u8;
+    while lines_done < n {
+        let buf = br.fill_buf().map_err(|e| StrucioError::io(path, e))?;
+        if buf.is_empty() {
+            if tok_count >= 3 && lines_done + 1 == n {
+                *line_no += 1;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let mut consumed = 0usize;
+        while consumed < buf.len() && lines_done < n {
+            let slice = &buf[consumed..];
+            if let Some(nl_rel) = memchr_newline(slice) {
+                let seg = &slice[..nl_rel];
+                if tok_count < 3 {
+                    for &b in seg {
+                        if b.is_ascii_whitespace() {
+                            in_tok = false;
+                        } else if !in_tok {
+                            in_tok = true;
+                            tok_count += 1;
+                            if tok_count == 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if tok_count < 3 {
+                    br.consume(consumed + nl_rel + 1);
+                    *cursor += (consumed + nl_rel + 1) as u64;
+                    *line_no += 1;
+                    return Ok(false);
+                }
+                lines_done += 1;
+                *line_no += 1;
+                tok_count = 0;
+                in_tok = false;
+                consumed += nl_rel + 1;
+            } else {
+                if tok_count < 3 {
+                    for &b in slice {
+                        if b.is_ascii_whitespace() {
+                            in_tok = false;
+                        } else if !in_tok {
+                            in_tok = true;
+                            tok_count += 1;
+                            if tok_count == 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                consumed = buf.len();
+            }
+        }
+        br.consume(consumed);
+        *cursor += consumed as u64;
+    }
+    Ok(true)
+}
+
+#[inline]
+fn memchr_newline(bytes: &[u8]) -> Option<usize> {
+    bytes.iter().position(|&b| b == b'\n')
 }
 
 impl XdatcarReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path).map_err(|e| StrucioError::io(&path, e))?;
-        let mut br = BufReader::with_capacity(256 * 1024, file);
+        let mut br = BufReader::with_capacity(512 * 1024, file);
         let mut entries = Vec::new();
-        let mut line = String::new();
+        let mut raw_line = Vec::<u8>::with_capacity(256);
+        let mut cursor = 0u64;
         let mut line_no = 0usize;
 
-        let read_next_line = |br: &mut BufReader<File>,
-                              line: &mut String,
-                              line_no: &mut usize|
+        let read_next_bytes = |br: &mut BufReader<File>,
+                               buf: &mut Vec<u8>,
+                               cursor: &mut u64,
+                               line_no: &mut usize|
          -> Result<Option<u64>> {
-            line.clear();
+            buf.clear();
             let n = br
-                .read_line(line)
+                .read_until(b'\n', buf)
                 .map_err(|e| StrucioError::io(&path, e))?;
             if n == 0 {
                 return Ok(None);
             }
+            *cursor += n as u64;
             *line_no += 1;
-            let pos = br.stream_position().map_err(|e| StrucioError::io(&path, e))?;
-            Ok(Some(pos))
+            Ok(Some(*cursor))
         };
 
         let read_header = |br: &mut BufReader<File>,
-                           comment_line: String,
-                           line: &mut String,
+                           comment_bytes: &[u8],
+                           buf: &mut Vec<u8>,
+                           cursor: &mut u64,
                            line_no: &mut usize|
-         -> Result<([f64; 9], [f64; 3], Vec<i32>, String)> {
-            let scale_line = if read_next_line(br, line, line_no)?.is_some() {
-                line.trim_end().to_string()
+         -> Result<([f64; 9], [f64; 3], Arc<Vec<i32>>, Arc<str>)> {
+            let comment = String::from_utf8_lossy(comment_bytes).trim_end().to_string();
+            let scale_line = if read_next_bytes(br, buf, cursor, line_no)?.is_some() {
+                String::from_utf8_lossy(buf).trim_end().to_string()
             } else {
                 return Err(StrucioError::parse("xdatcar", line_no.to_string(), "missing scale line"));
             };
             let scale_line_no = *line_no;
             let mut vecs = [String::new(), String::new(), String::new()];
             for v in &mut vecs {
-                if read_next_line(br, line, line_no)?.is_some() {
-                    *v = line.trim_end().to_string();
+                if read_next_bytes(br, buf, cursor, line_no)?.is_some() {
+                    *v = String::from_utf8_lossy(buf).trim_end().to_string();
                 } else {
                     return Err(StrucioError::parse(
                         "xdatcar",
@@ -274,48 +389,43 @@ impl XdatcarReader {
                 [&vecs[0], &vecs[1], &vecs[2]],
                 scale_line_no,
             )?;
-            let sp_line = if read_next_line(br, line, line_no)?.is_some() {
-                line.trim_end().to_string()
+            let sp_line = if read_next_bytes(br, buf, cursor, line_no)?.is_some() {
+                String::from_utf8_lossy(buf).trim_end().to_string()
             } else {
                 return Err(StrucioError::parse("xdatcar", line_no.to_string(), "missing species line"));
             };
             let sp_line_no = *line_no;
-            let cnt_line = if read_next_line(br, line, line_no)?.is_some() {
-                line.trim_end().to_string()
+            let cnt_line = if read_next_bytes(br, buf, cursor, line_no)?.is_some() {
+                String::from_utf8_lossy(buf).trim_end().to_string()
             } else {
                 return Err(StrucioError::parse("xdatcar", line_no.to_string(), "missing counts line"));
             };
-            let numbers = parse_species_and_counts(&sp_line, &cnt_line, sp_line_no)?;
-            Ok((cell, cart_scale, numbers, comment_line.trim_end().to_string()))
+            let numbers = Arc::new(parse_species_and_counts(&sp_line, &cnt_line, sp_line_no)?);
+            Ok((cell, cart_scale, numbers, Arc::from(comment)))
         };
 
         // Initial mandatory header.
-        if read_next_line(&mut br, &mut line, &mut line_no)?.is_none() {
+        if read_next_bytes(&mut br, &mut raw_line, &mut cursor, &mut line_no)?.is_none() {
             return Err(StrucioError::parse("xdatcar", "0", "empty XDATCAR file"));
         }
+        let first_comment = raw_line.clone();
         let (mut cur_cell, mut cur_cart_scale, mut cur_numbers, mut cur_comment) =
-            read_header(&mut br, line.clone(), &mut line, &mut line_no)?;
+            read_header(&mut br, &first_comment, &mut raw_line, &mut cursor, &mut line_no)?;
 
         loop {
-            let Some(after_pos) = read_next_line(&mut br, &mut line, &mut line_no)? else {
+            let Some(after_pos) =
+                read_next_bytes(&mut br, &mut raw_line, &mut cursor, &mut line_no)?
+            else {
                 break;
             };
-            let trimmed = line.trim();
+            let trimmed = trim_ascii_whitespace(&raw_line);
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((direct, step)) = parse_config_header(trimmed) {
+            if let Some((direct, step)) = parse_config_header_bytes(trimmed) {
                 let coord_offset = after_pos;
                 let n = cur_numbers.len();
-                let mut complete = true;
-                for _ in 0..n {
-                    if read_next_line(&mut br, &mut line, &mut line_no)?.is_none()
-                        || line.split_whitespace().count() < 3
-                    {
-                        complete = false;
-                        break;
-                    }
-                }
+                let complete = skip_coord_lines(&mut br, &path, n, &mut cursor, &mut line_no)?;
                 if !complete {
                     break;
                 }
@@ -324,15 +434,15 @@ impl XdatcarReader {
                     cell: cur_cell,
                     direct,
                     cart_scale: cur_cart_scale,
-                    numbers: cur_numbers.clone(),
+                    numbers: Arc::clone(&cur_numbers),
                     step,
-                    comment: cur_comment.clone(),
+                    comment: Arc::clone(&cur_comment),
                 });
             } else {
                 // Variable-cell NPT XDATCAR repeats full header block between frames.
-                let header_comment = line.clone();
+                let header_comment = raw_line.clone();
                 let (cell, cart_scale, numbers, comment) =
-                    read_header(&mut br, header_comment, &mut line, &mut line_no)?;
+                    read_header(&mut br, &header_comment, &mut raw_line, &mut cursor, &mut line_no)?;
                 cur_cell = cell;
                 cur_cart_scale = cart_scale;
                 cur_numbers = numbers;
@@ -434,7 +544,7 @@ impl XdatcarReader {
             raw
         };
 
-        let mut frame = Frame::new(entry.numbers.clone(), positions)?;
+        let mut frame = Frame::new((*entry.numbers).clone(), positions)?;
         frame.cell = Some(entry.cell);
         frame.pbc = [true, true, true];
         if let Some(step) = entry.step {
@@ -443,7 +553,7 @@ impl XdatcarReader {
         if !entry.comment.is_empty() {
             frame
                 .info
-                .insert("comment".to_string(), MetaValue::String(entry.comment.clone()));
+                .insert("comment".to_string(), MetaValue::String(entry.comment.to_string()));
         }
         Ok(frame)
     }

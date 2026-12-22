@@ -622,6 +622,7 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
     let mut free_energy: Option<f64> = None;
     let mut stress: Option<[f64; 6]> = None;
     let mut props: Option<Vec<PropertySpec>> = None;
+    let mut fallback_energy: Option<f64> = None;
     let mut info: BTreeMap<String, MetaValue> = BTreeMap::new();
 
     for (k, v, was_quoted) in kvs {
@@ -654,6 +655,12 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
                 energy = Some(ev);
             }
         } else if was_quoted {
+            if fallback_energy.is_none()
+                && (k.eq_ignore_ascii_case("ref_energy") || k.eq_ignore_ascii_case("dft_energy"))
+                && let Some(ev) = parse_f64_bytes(v.as_bytes())
+            {
+                fallback_energy = Some(ev);
+            }
             let parsed = parse_meta_value(&v);
             match parsed {
                 MetaValue::IntVec(_) | MetaValue::FloatVec(_) | MetaValue::Matrix { .. } => {
@@ -664,10 +671,19 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
                 }
             }
         } else {
+            if fallback_energy.is_none()
+                && (k.eq_ignore_ascii_case("ref_energy") || k.eq_ignore_ascii_case("dft_energy"))
+                && let Some(ev) = parse_f64_bytes(v.as_bytes())
+            {
+                fallback_energy = Some(ev);
+            }
             info.insert(k, parse_meta_value(&v));
         }
     }
 
+    if energy.is_none() && free_energy.is_none() {
+        energy = fallback_energy;
+    }
     if energy.is_none() && !is_extxyz {
         energy = extract_plain_energy(comment);
     }
@@ -731,6 +747,22 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
     let mut extra_arrays: Vec<(usize, ArrayData)> = Vec::new();
     let mut extra_names: Vec<String> = Vec::new();
 
+    let forces_prop_idx = prop_specs
+        .iter()
+        .position(|p| matches!((p.name.as_str(), p.kind, p.cols), ("forces" | "force", PropType::Real, 3)))
+        .or_else(|| {
+            prop_specs.iter().position(|p| {
+                if p.kind != PropType::Real || p.cols != 3 {
+                    return false;
+                }
+                let lower = p.name.to_ascii_lowercase();
+                lower == "forces"
+                    || lower == "force"
+                    || lower.ends_with("_forces")
+                    || lower.ends_with("_force")
+            })
+        });
+
     for (idx, p) in prop_specs.iter().enumerate() {
         let cap = n_atoms.checked_mul(p.cols).ok_or_else(|| {
             StrucioError::parse("extxyz", "Properties", "array capacity overflow")
@@ -739,7 +771,7 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
             ("species", PropType::Str, 1) => has_species_col = true,
             ("Z", PropType::Int, 1) => has_numbers_col = true,
             ("pos", PropType::Real, 3) => {}
-            ("forces" | "force", PropType::Real, 3) => {
+            _ if Some(idx) == forces_prop_idx => {
                 let mut v = Vec::new();
                 v.try_reserve_exact(n3).map_err(|_| StrucioError::parse("extxyz", "forces", "allocation failed"))?;
                 forces = Some(v);
@@ -901,7 +933,7 @@ pub fn parse_frame_bytes(data: &[u8]) -> Result<Frame> {
                         positions.push(v);
                     }
                 }
-                ("forces" | "force", PropType::Real, 3) => {
+                _ if Some(p_idx) == forces_prop_idx => {
                     let out = forces.as_mut().unwrap();
                     for _ in 0..3 {
                         let tok = next_tok().ok_or_else(|| {
@@ -2119,5 +2151,51 @@ H 0.76 2.92 3.0 -0.1 0.15 -0.2 T
         assert_eq!(bad_kv_reader.len(), 1);
         assert!(!bad_kv_reader.report().file_incomplete);
         assert_eq!(bad_kv_reader.report().warnings[0].code, "INVALID_FINAL_FRAME");
+    }
+
+    #[test]
+    fn ref_energy_and_ref_forces_fallback() {
+        let raw = "\
+2
+Lattice=\"10 0 0 0 10 0 0 0 10\" Properties=species:S:1:pos:R:3:REF_forces:R:3 REF_energy=-12.5 pbc=\"T T T\"
+H 0.0 0.0 0.0 0.3 0.4 0.0
+O 1.0 0.0 0.0 -0.1 0.0 0.0
+";
+        let frame = parse_frame_bytes(raw.as_bytes()).unwrap();
+        assert_eq!(frame.energy, Some(-12.5));
+        assert_eq!(frame.info.get("REF_energy"), Some(&MetaValue::Float(-12.5)));
+        let f = frame.forces.as_ref().expect("REF_forces populated frame.forces");
+        assert_eq!(f.len(), 6);
+        assert!((frame.fmax(true).unwrap() - 0.5).abs() < 1e-12);
+
+        // Primary energy/forces take precedence over REF_* aliases.
+        let both = "\
+1
+Properties=species:S:1:pos:R:3:REF_forces:R:3:forces:R:3 REF_energy=-9.0 energy=-1.5 pbc=\"F F F\"
+H 0.0 0.0 0.0 9.0 0.0 0.0 0.0 0.25 0.0
+";
+        let frame2 = parse_frame_bytes(both.as_bytes()).unwrap();
+        assert_eq!(frame2.energy, Some(-1.5));
+        assert!((frame2.fmax(true).unwrap() - 0.25).abs() < 1e-12);
+
+        // free_energy beats REF_energy, and mixed-case Ref_Forces + quoted DFT_energy are supported.
+        let free_beats_ref = "\
+1
+Properties=species:S:1:pos:R:3:Ref_Forces:R:3 REF_energy=-99.0 free_energy=-3.25 pbc=\"F F F\"
+H 0.0 0.0 0.0 0.6 0.8 0.0
+";
+        let frame3 = parse_frame_bytes(free_beats_ref.as_bytes()).unwrap();
+        assert_eq!(frame3.energy, None);
+        assert_eq!(frame3.free_energy, Some(-3.25));
+        assert_eq!(frame3.effective_energy(), Some(-3.25));
+        assert!((frame3.fmax(true).unwrap() - 1.0).abs() < 1e-12);
+
+        let quoted_dft = "\
+1
+Properties=species:S:1:pos:R:3 DFT_energy=\"-8.5\" pbc=\"F F F\"
+H 0.0 0.0 0.0
+";
+        let frame4 = parse_frame_bytes(quoted_dft.as_bytes()).unwrap();
+        assert_eq!(frame4.energy, Some(-8.5));
     }
 }

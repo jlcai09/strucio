@@ -15,6 +15,7 @@ pub const CWS_RECORD_DONE: u8 = 2;
 pub const CWS_RECORD_ERROR: u8 = 3;
 pub const QDELTA16_SCALE: f64 = 1000.0;
 pub const QDELTA16_ENCODING: &str = "qdelta16-split-v1";
+pub const VARIABLE_ATOMS_ENCODING: &str = "variable-atoms-v1";
 
 const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024 * 1024;
@@ -64,6 +65,8 @@ pub struct Cwb1Header {
     pub pbc: [bool; 3],
     pub arrays: BTreeMap<String, ArraySliceMeta>,
     pub nan_means_null: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub positions_encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,20 +258,79 @@ fn push_aligned_bytes(
     );
 }
 
+fn push_f32_le(out: &mut Vec<u8>, values: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has no padding bits and any bit pattern is valid as u8;
+        // on little-endian targets the in-memory layout matches float32-le.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(values.len().saturating_mul(4));
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn push_i32_le(out: &mut Vec<u8>, values: &[i32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: i32 has no padding bits and any bit pattern is valid as u8;
+        // on little-endian targets the in-memory layout matches int32-le.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(values.len().saturating_mul(4));
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 fn f32_slice_to_le(values: &[f32], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(values.len().saturating_mul(4));
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
+    push_f32_le(out, values);
 }
 
 fn i32_slice_to_le(values: &[i32], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(values.len().saturating_mul(4));
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
+    push_i32_le(out, values);
+}
+
+fn plan_array(
+    cursor: &mut usize,
+    arrays: &mut BTreeMap<String, ArraySliceMeta>,
+    name: &str,
+    byte_length: usize,
+    shape: Vec<usize>,
+    alignment: usize,
+) -> usize {
+    let pad = if alignment > 1 {
+        (alignment - (*cursor % alignment)) % alignment
+    } else {
+        0
+    };
+    *cursor += pad;
+    let offset = *cursor;
+    *cursor += byte_length;
+    arrays.insert(
+        name.to_string(),
+        ArraySliceMeta {
+            offset,
+            byte_length,
+            shape,
+        },
+    );
+    pad
 }
 
 fn validate_batch(batch: &FrameBatchF32, frame_indices: Option<&[i32]>) -> Result<()> {
@@ -354,8 +416,7 @@ pub fn encode_cwb1(
     }
 
     let mut arrays = BTreeMap::new();
-    let mut bin = Vec::new();
-    let mut scratch = Vec::new();
+    let mut cursor = 0usize;
 
     let qdelta = match codec {
         PositionCodec::Raw => None,
@@ -363,100 +424,95 @@ pub fn encode_cwb1(
     };
     let used_qdelta = qdelta.is_some();
 
-    if let Some((q0, split)) = qdelta {
-        i32_slice_to_le(&q0, &mut scratch);
-        push_aligned_bytes(
-            &mut bin,
+    let (pos_pad1, pos_pad2) = if let Some((ref q0, ref split)) = qdelta {
+        let p1 = plan_array(
+            &mut cursor,
             &mut arrays,
             "positions_q0",
-            &scratch,
+            q0.len().saturating_mul(4),
             vec![batch.n_atoms, 3],
             4,
         );
-        push_aligned_bytes(
-            &mut bin,
+        let p2 = plan_array(
+            &mut cursor,
             &mut arrays,
             "positions_qdelta_split",
-            &split,
+            split.len(),
             vec![2, batch.count - 1, batch.n_atoms, 3],
             1,
         );
+        (p1, p2)
     } else {
-        f32_slice_to_le(&batch.positions, &mut scratch);
-        push_aligned_bytes(
-            &mut bin,
+        let p1 = plan_array(
+            &mut cursor,
             &mut arrays,
             "positions",
-            &scratch,
+            batch.positions.len().saturating_mul(4),
             vec![batch.count, batch.n_atoms, 3],
             4,
         );
-    }
+        (p1, 0)
+    };
 
-    if let Some(fi) = meta.frame_indices {
-        i32_slice_to_le(fi, &mut scratch);
-        push_aligned_bytes(
-            &mut bin,
+    let fi_pad = meta.frame_indices.map(|fi| {
+        plan_array(
+            &mut cursor,
             &mut arrays,
             "frame_indices",
-            &scratch,
+            fi.len().saturating_mul(4),
             vec![batch.count],
             4,
-        );
-    }
+        )
+    });
 
-    f32_slice_to_le(&batch.cells, &mut scratch);
-    push_aligned_bytes(
-        &mut bin,
+    let cells_pad = plan_array(
+        &mut cursor,
         &mut arrays,
         "cells",
-        &scratch,
+        batch.cells.len().saturating_mul(4),
         vec![batch.count, 3, 3],
         4,
     );
 
-    if let Some(ref tags) = batch.tags {
-        i32_slice_to_le(tags, &mut scratch);
-        push_aligned_bytes(
-            &mut bin,
+    let tags_pad = batch.tags.as_ref().map(|tags| {
+        plan_array(
+            &mut cursor,
             &mut arrays,
             "tags",
-            &scratch,
+            tags.len().saturating_mul(4),
             vec![batch.count, batch.n_atoms],
             4,
-        );
-    }
+        )
+    });
 
-    f32_slice_to_le(&batch.energy, &mut scratch);
-    push_aligned_bytes(
-        &mut bin,
+    let energy_pad = plan_array(
+        &mut cursor,
         &mut arrays,
         "energy",
-        &scratch,
+        batch.energy.len().saturating_mul(4),
         vec![batch.count],
         4,
     );
 
-    f32_slice_to_le(&batch.fmax, &mut scratch);
-    push_aligned_bytes(
-        &mut bin,
+    let fmax_pad = plan_array(
+        &mut cursor,
         &mut arrays,
         "fmax",
-        &scratch,
+        batch.fmax.len().saturating_mul(4),
         vec![batch.count],
         4,
     );
 
-    if let Some(ref fm) = batch.fixed_mask {
-        push_aligned_bytes(
-            &mut bin,
+    let fm_pad = batch.fixed_mask.as_ref().map(|fm| {
+        plan_array(
+            &mut cursor,
             &mut arrays,
             "fixed_mask",
-            fm,
+            fm.len(),
             vec![batch.count, batch.n_atoms],
             1,
-        );
-    }
+        )
+    });
 
     let header = Cwb1Header {
         version: 1,
@@ -475,12 +531,207 @@ pub fn encode_cwb1(
         pbc: batch.pbc,
         arrays,
         nan_means_null: vec!["energy".to_string(), "fmax".to_string()],
+        frame_encoding: None,
         positions_encoding: used_qdelta.then(|| QDELTA16_ENCODING.to_string()),
         positions_scale: used_qdelta.then_some(QDELTA16_SCALE),
     };
 
     let header_bytes = serde_json::to_vec(&header)
         .map_err(|e| StrucioError::InvalidData(format!("failed to serialize CWB1 header: {e}")))?;
+    let header_len_u32 = u32::try_from(header_bytes.len()).map_err(|_| {
+        StrucioError::InvalidData("CWB1 JSON header exceeds u32 length".to_string())
+    })?;
+    let header_pad = (4 - (header_bytes.len() % 4)) % 4;
+
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + header_pad + cursor);
+    out.extend_from_slice(CWB1_MAGIC);
+    out.extend_from_slice(&header_len_u32.to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.resize(out.len() + header_pad, 0);
+
+    if let Some((q0, split)) = qdelta {
+        if pos_pad1 > 0 {
+            out.resize(out.len() + pos_pad1, 0);
+        }
+        push_i32_le(&mut out, &q0);
+        if pos_pad2 > 0 {
+            out.resize(out.len() + pos_pad2, 0);
+        }
+        out.extend_from_slice(&split);
+    } else {
+        if pos_pad1 > 0 {
+            out.resize(out.len() + pos_pad1, 0);
+        }
+        push_f32_le(&mut out, &batch.positions);
+    }
+
+    if let (Some(fi), Some(pad)) = (meta.frame_indices, fi_pad) {
+        if pad > 0 {
+            out.resize(out.len() + pad, 0);
+        }
+        push_i32_le(&mut out, fi);
+    }
+
+    if cells_pad > 0 {
+        out.resize(out.len() + cells_pad, 0);
+    }
+    push_f32_le(&mut out, &batch.cells);
+
+    if let (Some(tags), Some(pad)) = (batch.tags.as_ref(), tags_pad) {
+        if pad > 0 {
+            out.resize(out.len() + pad, 0);
+        }
+        push_i32_le(&mut out, tags);
+    }
+
+    if energy_pad > 0 {
+        out.resize(out.len() + energy_pad, 0);
+    }
+    push_f32_le(&mut out, &batch.energy);
+
+    if fmax_pad > 0 {
+        out.resize(out.len() + fmax_pad, 0);
+    }
+    push_f32_le(&mut out, &batch.fmax);
+
+    if let (Some(fm), Some(pad)) = (batch.fixed_mask.as_ref(), fm_pad) {
+        if pad > 0 {
+            out.resize(out.len() + pad, 0);
+        }
+        out.extend_from_slice(fm);
+    }
+
+    Ok(out)
+}
+
+/// Encode a variable-topology slice of `Frame`s into a `variable-atoms-v1` `CWB1` payload.
+///
+/// Mirrors the Python ChemSSH backend layout (`_build_variable_binary_payload`) and
+/// frontend parser (`frontend/src/api/structures.ts`).
+pub fn encode_cwb1_variable(
+    frames: &[strucio_core::Frame],
+    meta: &Cwb1Meta<'_>,
+) -> Result<Vec<u8>> {
+    let count = frames.len();
+    if count == 0 {
+        return Err(StrucioError::InvalidData(
+            "variable CWB1 chunk has no frames".to_string(),
+        ));
+    }
+    if let Some(fi) = meta.frame_indices
+        && fi.len() != count
+    {
+        return Err(StrucioError::InvalidData(format!(
+            "frame_indices length mismatch: expected {count}, got {}",
+            fi.len()
+        )));
+    }
+
+    let mut frame_atom_counts = Vec::with_capacity(count);
+    let mut total_atoms = 0usize;
+    for frame in frames {
+        frame.validate()?;
+        let n = frame.numbers.len();
+        if n == 0 {
+            return Err(StrucioError::InvalidData(
+                "variable CWB1 does not support empty frames".to_string(),
+            ));
+        }
+        frame_atom_counts.push(i32::try_from(n).map_err(|_| {
+            StrucioError::InvalidData(format!("frame atom count {n} exceeds i32"))
+        })?);
+        total_atoms = total_atoms
+            .checked_add(n)
+            .ok_or_else(|| StrucioError::InvalidData("variable CWB1 atom count overflows".to_string()))?;
+    }
+
+    let mut positions = Vec::with_capacity(total_atoms * 3);
+    let mut numbers = Vec::with_capacity(total_atoms);
+    let mut tags = Vec::with_capacity(total_atoms);
+    let mut fixed_mask = Vec::with_capacity(total_atoms);
+    let mut cells = Vec::with_capacity(count * 9);
+    let mut pbc = Vec::with_capacity(count * 3);
+    let mut energy = Vec::with_capacity(count);
+    let mut fmax = Vec::with_capacity(count);
+
+    for frame in frames {
+        let n = frame.numbers.len();
+        for &v in &frame.positions {
+            positions.push(v as f32);
+        }
+        numbers.extend_from_slice(&frame.numbers);
+        if let Some(ref ft) = frame.tags {
+            tags.extend_from_slice(ft);
+        } else {
+            tags.resize(tags.len() + n, 0);
+        }
+        let base_fm = fixed_mask.len();
+        fixed_mask.resize(base_fm + n, 0);
+        for idx in frame.fixed_indices() {
+            if idx < n {
+                fixed_mask[base_fm + idx] = 1;
+            }
+        }
+        let cell = frame.cell.unwrap_or([0.0; 9]);
+        for &v in &cell {
+            cells.push(v as f32);
+        }
+        for &b in &frame.pbc {
+            pbc.push(u8::from(b));
+        }
+        energy.push(frame.effective_energy().map(|v| v as f32).unwrap_or(f32::NAN));
+        fmax.push(frame.fmax(true).map(|v| v as f32).unwrap_or(f32::NAN));
+    }
+
+    let mut arrays = BTreeMap::new();
+    let mut bin = Vec::new();
+    let mut scratch = Vec::new();
+
+    if let Some(fi) = meta.frame_indices {
+        i32_slice_to_le(fi, &mut scratch);
+        push_aligned_bytes(&mut bin, &mut arrays, "frame_indices", &scratch, vec![count], 4);
+    }
+    i32_slice_to_le(&frame_atom_counts, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "frame_atom_counts", &scratch, vec![count], 4);
+    f32_slice_to_le(&positions, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "positions", &scratch, vec![total_atoms, 3], 4);
+    i32_slice_to_le(&numbers, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "numbers", &scratch, vec![total_atoms], 4);
+    i32_slice_to_le(&tags, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "tags", &scratch, vec![total_atoms], 4);
+    push_aligned_bytes(&mut bin, &mut arrays, "fixed_mask", &fixed_mask, vec![total_atoms], 1);
+    f32_slice_to_le(&cells, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "cells", &scratch, vec![count, 3, 3], 4);
+    push_aligned_bytes(&mut bin, &mut arrays, "pbc", &pbc, vec![count, 3], 1);
+    f32_slice_to_le(&energy, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "energy", &scratch, vec![count], 4);
+    f32_slice_to_le(&fmax, &mut scratch);
+    push_aligned_bytes(&mut bin, &mut arrays, "fmax", &scratch, vec![count], 4);
+
+    let header = Cwb1Header {
+        version: 1,
+        dtype: "float32-le".to_string(),
+        int_dtype: "int32-le".to_string(),
+        start: meta.start,
+        count,
+        n_frames_total: meta.n_frames_total,
+        n_atoms: 0,
+        topology_stable: false,
+        path: meta.path.to_string(),
+        name: meta.name.to_string(),
+        format: meta.format.to_string(),
+        symbols: Vec::new(),
+        numbers: Vec::new(),
+        pbc: [false, false, false],
+        arrays,
+        nan_means_null: vec!["energy".to_string(), "fmax".to_string()],
+        frame_encoding: Some(VARIABLE_ATOMS_ENCODING.to_string()),
+        positions_encoding: None,
+        positions_scale: None,
+    };
+
+    let header_bytes = serde_json::to_vec(&header)
+        .map_err(|e| StrucioError::InvalidData(format!("failed to serialize variable CWB1 header: {e}")))?;
     let header_len_u32 = u32::try_from(header_bytes.len()).map_err(|_| {
         StrucioError::InvalidData("CWB1 JSON header exceeds u32 length".to_string())
     })?;
@@ -584,6 +835,11 @@ pub fn decode_cwb1(bytes: &[u8]) -> Result<DecodedCwb1> {
         return Err(StrucioError::InvalidData(format!(
             "unsupported CWB1 version {}",
             header.version
+        )));
+    }
+    if let Some(ref enc) = header.frame_encoding {
+        return Err(StrucioError::InvalidData(format!(
+            "decode_cwb1 does not support frame_encoding '{enc}'"
         )));
     }
     if header.dtype != "float32-le" || header.int_dtype != "int32-le" {
@@ -706,6 +962,22 @@ fn encode_cws_record(record_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Encode a `CHUNK` record carrying a complete `CWB1` payload.
+/// Build the 5-byte `CWS1` chunk record header (`[type, u32 le length]`) for zero-copy streaming.
+pub fn encode_cws_chunk_header(payload_len: usize) -> Result<[u8; 5]> {
+    if payload_len > MAX_PAYLOAD_BYTES {
+        return Err(StrucioError::InvalidData(format!(
+            "CWS1 record payload exceeds limit ({payload_len} bytes)"
+        )));
+    }
+    let len_u32 = u32::try_from(payload_len).map_err(|_| {
+        StrucioError::InvalidData("CWS1 record payload overflows u32 length".to_string())
+    })?;
+    let mut hdr = [0u8; 5];
+    hdr[0] = CWS_RECORD_CHUNK;
+    hdr[1..5].copy_from_slice(&len_u32.to_le_bytes());
+    Ok(hdr)
+}
+
 pub fn encode_cws_chunk(cwb1_payload: &[u8]) -> Result<Vec<u8>> {
     encode_cws_record(CWS_RECORD_CHUNK, cwb1_payload)
 }
@@ -962,5 +1234,91 @@ mod tests {
         assert!(decode_cws_stream(&stream[..stream.len() - 3]).is_err());
         assert!(decode_cws_stream(b"BAD!").is_err());
         assert!(decode_cwb1(b"CWB1\x01\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn cwb1_variable_atoms_encoding_layout() {
+        let mut f0 = strucio_core::Frame::new(vec![1, 8], vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+        f0.pbc = [true, true, true];
+        f0.energy = Some(-5.5);
+        f0.forces = Some(vec![0.3, 0.4, 0.0, 0.0, 0.0, 0.0]);
+        f0.constraints.push(strucio_core::Constraint::FixAtoms { indices: vec![1] });
+
+        let mut f1 = strucio_core::Frame::new(vec![6], vec![2.0, 3.0, 4.0]).unwrap();
+        f1.pbc = [false, false, false];
+        // energy=None, free_energy=Some(-2.25) -> effective_energy falls back to free_energy
+        f1.free_energy = Some(-2.25);
+
+        let mut f2 = strucio_core::Frame::new(vec![7], vec![0.0, 1.0, 2.0]).unwrap();
+        f2.pbc = [false, false, false];
+        // both energy and forces None -> NaN in wire payload
+
+        let idx = [0i32, 3i32, 5i32];
+        let meta = Cwb1Meta {
+            start: 0,
+            n_frames_total: 6,
+            path: "/tmp/var.extxyz",
+            name: "var.extxyz",
+            format: "extxyz",
+            frame_indices: Some(&idx),
+        };
+        let bytes = encode_cwb1_variable(&[f0, f1, f2], &meta).unwrap();
+        assert!(bytes.starts_with(CWB1_MAGIC));
+        assert!(decode_cwb1(&bytes).is_err(), "fixed-topology decode_cwb1 must reject variable-atoms-v1");
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let header: Cwb1Header = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
+        assert_eq!(header.frame_encoding.as_deref(), Some(VARIABLE_ATOMS_ENCODING));
+        assert_eq!(header.n_atoms, 0);
+        assert!(!header.topology_stable);
+        assert!(header.symbols.is_empty());
+        assert!(header.numbers.is_empty());
+        assert_eq!(header.pbc, [false, false, false]);
+        assert_eq!(header.arrays["frame_atom_counts"].shape, vec![3]);
+        assert_eq!(header.arrays["positions"].shape, vec![4, 3]);
+        assert_eq!(header.arrays["numbers"].shape, vec![4]);
+        assert_eq!(header.arrays["tags"].shape, vec![4]);
+        assert_eq!(header.arrays["fixed_mask"].shape, vec![4]);
+        assert_eq!(header.arrays["cells"].shape, vec![3, 3, 3]);
+        assert_eq!(header.arrays["pbc"].shape, vec![3, 3]);
+        assert_eq!(header.arrays["energy"].shape, vec![3]);
+        assert_eq!(header.arrays["fmax"].shape, vec![3]);
+        assert_eq!(header.arrays["frame_indices"].shape, vec![3]);
+
+        let hpad = (4 - (hlen % 4)) % 4;
+        let bin = &bytes[8 + hlen + hpad..];
+        for (name, spec) in &header.arrays {
+            assert!(spec.offset + spec.byte_length <= bin.len(), "{name} out of bounds");
+            if !matches!(name.as_str(), "fixed_mask" | "pbc") {
+                assert_eq!(spec.offset % 4, 0, "{name} not 4-byte aligned");
+            }
+        }
+        let fm = &header.arrays["fixed_mask"];
+        assert_eq!(&bin[fm.offset..fm.offset + fm.byte_length], &[0, 1, 0, 0]);
+        let en = &header.arrays["energy"];
+        let e0 = f32::from_le_bytes(bin[en.offset..en.offset + 4].try_into().unwrap());
+        let e1 = f32::from_le_bytes(bin[en.offset + 4..en.offset + 8].try_into().unwrap());
+        let e2 = f32::from_le_bytes(bin[en.offset + 8..en.offset + 12].try_into().unwrap());
+        assert!((e0 - (-5.5)).abs() < 1e-6);
+        assert!((e1 - (-2.25)).abs() < 1e-6);
+        assert!(e2.is_nan());
+        let fx = &header.arrays["fmax"];
+        let fx0 = f32::from_le_bytes(bin[fx.offset..fx.offset + 4].try_into().unwrap());
+        let fx1 = f32::from_le_bytes(bin[fx.offset + 4..fx.offset + 8].try_into().unwrap());
+        // Atom 1 is fixed, atom 0 has force norm 0.5
+        assert!((fx0 - 0.5).abs() < 1e-6);
+        assert!(fx1.is_nan());
+
+        // Reject mixed empty + non-empty frame chunk and invalid frame lengths.
+        let empty = strucio_core::Frame::new(vec![], vec![]).unwrap();
+        let valid = strucio_core::Frame::new(vec![1], vec![0.0, 0.0, 0.0]).unwrap();
+        let meta2 = Cwb1Meta {
+            start: 0,
+            n_frames_total: 2,
+            path: "/tmp/var.extxyz",
+            name: "var.extxyz",
+            format: "extxyz",
+            frame_indices: None,
+        };
+        assert!(encode_cwb1_variable(&[empty, valid], &meta2).is_err());
     }
 }

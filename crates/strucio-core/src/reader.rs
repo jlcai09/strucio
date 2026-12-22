@@ -203,6 +203,16 @@ impl AnyReader {
         }
     }
 
+    /// Optional fast batch reader returning a fixed-topology `FrameBatchF32`.
+    /// Returns `Ok(None)` if the format does not provide a fast batch path or
+    /// if the requested frames do not share uniform topology (`numbers`, `pbc`).
+    pub fn read_batch_f32(&self, indices: &[usize]) -> Result<Option<crate::FrameBatchF32>> {
+        match self {
+            Self::AseTraj(r) => r.read_batch_f32(indices, true),
+            _ => Ok(None),
+        }
+    }
+
     pub fn report(&self) -> Option<&ScanReport> {
         match self {
             Self::ExtXyz(r) => Some(r.report()),

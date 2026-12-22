@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "strucio"
-version = "0.1.0"
+version = "0.1.1"
 description = "High-performance computational chemistry structure parser and asynchronous exporter powered by Rust."
 readme = "README.md"
 requires-python = ">=3.11"

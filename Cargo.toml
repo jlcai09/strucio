@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -19,9 +19,9 @@ readme = "README.md"
 authors = ["jlcai"]
 
 [workspace.dependencies]
-strucio-core = { path = "crates/strucio-core", version = "0.1.0" }
-strucio-async = { path = "crates/strucio-async", version = "0.1.0" }
-strucio-wire = { path = "crates/strucio-wire", version = "0.1.0" }
+strucio-core = { path = "crates/strucio-core", version = "0.1.1" }
+strucio-async = { path = "crates/strucio-async", version = "0.1.1" }
+strucio-wire = { path = "crates/strucio-wire", version = "0.1.1" }
 
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }

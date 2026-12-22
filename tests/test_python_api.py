@@ -60,7 +60,7 @@ def _make_sample_frames(n: int = 8) -> list[Atoms]:
 
 
 def test_version_and_detect_format():
-    assert strucio.__version__ == "0.1.0"
+    assert strucio.__version__ == "0.1.1"
     assert strucio.detect_format("traj.extxyz") == "extxyz"
     assert strucio.detect_format("POSCAR") == "poscar"
     assert strucio.detect_format("run.traj") == "ase-traj"

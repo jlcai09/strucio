@@ -639,7 +639,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strucio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "strucio-async",
  "strucio-core",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "strucio-async"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-queue",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "strucio-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "mimalloc",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "strucio-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fast-float2",
  "itoa",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "strucio-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "numpy",
  "pyo3",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "strucio-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
